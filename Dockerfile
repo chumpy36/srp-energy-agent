@@ -37,6 +37,7 @@ RUN mkdir -p /app/data /app/logs
 RUN ln -s /app/data/config.json          /app/config.json          ; true
 RUN ln -s /app/data/state.json           /app/state.json           ; true
 RUN ln -s /app/data/day_history.json     /app/day_history.json     ; true
+RUN ln -s /app/data/comfort_log.csv      /app/comfort_log.csv      ; true
 RUN ln -s /app/data/nest_token.json      /app/nest_token.json      ; true
 RUN ln -s /app/data/client_secrets.json  /app/client_secrets.json  ; true
 RUN ln -s /app/data/tesla_cache.json     /app/tesla_cache.json     ; true

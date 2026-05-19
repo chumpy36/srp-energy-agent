@@ -16,6 +16,7 @@ Requirements:
   pip install teslapy requests google-auth google-auth-oauthlib pytz schedule
 """
 
+import csv
 import json
 import logging
 import math
@@ -36,6 +37,7 @@ BASE_DIR    = Path(__file__).parent
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE  = BASE_DIR / "state.json"
 HISTORY_FILE= BASE_DIR / "day_history.json"
+COMFORT_LOG = BASE_DIR / "comfort_log.csv"
 LOG_FILE    = BASE_DIR / "agent.log"
 TOKEN_FILE  = BASE_DIR / "nest_token.json"
 
@@ -703,8 +705,12 @@ def get_nest_state(config: dict) -> dict:
             info_trait = traits.get("sdm.devices.traits.Info", {})
             eco_trait  = traits.get("sdm.devices.traits.ThermostatEco", {})
             mode_trait = traits.get("sdm.devices.traits.ThermostatMode", {})
+            hvac_trait = traits.get("sdm.devices.traits.ThermostatHvac", {})
+            hum_trait  = traits.get("sdm.devices.traits.Humidity", {})
             eco_active = eco_trait.get("mode", "OFF") != "OFF"
             hvac_mode  = mode_trait.get("mode", "OFF")
+            hvac_status = hvac_trait.get("status", "")   # HEATING / COOLING / OFF
+            humidity   = hum_trait.get("ambientHumidityPercent")
 
             name_display = info_trait.get("customName") or ""
             if not name_display:
@@ -736,6 +742,8 @@ def get_nest_state(config: dict) -> dict:
                     "device_id":      device["name"],
                     "eco_active":     eco_active,
                     "hvac_mode":      hvac_mode,
+                    "hvac_status":    hvac_status,
+                    "humidity_pct":   humidity,
                 }
                 eco_tag = " [ECO]" if eco_active else ""
                 log.info(f"Nest [{zone_id}] {name_display}: current {ambient_f}°F, set {set_f}°F, mode {hvac_mode}{eco_tag}")
@@ -888,6 +896,58 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2, default=str))
+
+COMFORT_LOG_COLUMNS = [
+    "timestamp", "season", "sub_phase", "is_peak", "is_pre_peak", "is_top_off",
+    "family_temp_f", "family_set_f", "family_hvac", "family_humidity_pct",
+    "guest_temp_f", "guest_set_f", "guest_hvac", "guest_humidity_pct",
+    "outside_f", "battery_pct", "solar_kw", "load_kw", "grid_kw",
+    "margin_tier", "lever", "powerwall_mode",
+]
+
+def write_comfort_log(now: datetime, nest_devs: dict, state: dict, decision: dict) -> None:
+    """Append one row per cycle to comfort_log.csv.
+
+    Schema is COMFORT_LOG_COLUMNS. Missing trait values write empty cells
+    so the file stays valid even when Nest is unreachable or returns partial data.
+    """
+    def z(zone, key):
+        return nest_devs.get(zone, {}).get(key, "")
+
+    row = {
+        "timestamp":           now.isoformat(timespec="seconds"),
+        "season":              decision.get("season", ""),
+        "sub_phase":           decision.get("sub_phase") or "",
+        "is_peak":             decision.get("is_peak", False),
+        "is_pre_peak":         decision.get("is_pre_peak", False),
+        "is_top_off":          decision.get("is_top_off", False),
+        "family_temp_f":       z("family", "current_temp_f"),
+        "family_set_f":        z("family", "set_temp_f"),
+        "family_hvac":         z("family", "hvac_status"),
+        "family_humidity_pct": z("family", "humidity_pct"),
+        "guest_temp_f":        z("guest", "current_temp_f"),
+        "guest_set_f":         z("guest", "set_temp_f"),
+        "guest_hvac":          z("guest", "hvac_status"),
+        "guest_humidity_pct":  z("guest", "humidity_pct"),
+        "outside_f":           state.get("outside_temp_f", ""),
+        "battery_pct":         state.get("battery_pct", ""),
+        "solar_kw":            state.get("solar_kw", ""),
+        "load_kw":             state.get("load_kw", ""),
+        "grid_kw":             state.get("grid_kw", ""),
+        "margin_tier":         (decision.get("margin_tier") or {}).get("label", ""),
+        "lever":               decision.get("lever", ""),
+        "powerwall_mode":      decision.get("powerwall_mode", ""),
+    }
+
+    write_header = not COMFORT_LOG.exists()
+    try:
+        with open(COMFORT_LOG, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=COMFORT_LOG_COLUMNS)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as e:
+        log.warning(f"comfort_log write failed: {e}")
 
 def update_daily_record(state: dict, pwall: dict, dt: datetime) -> dict:
     """
@@ -1108,6 +1168,8 @@ def _run_cycle(config: dict) -> None:
     state["last_decision"]      = decision
     state["poll_interval_mins"] = decision["poll_interval_mins"]
     save_state(state)
+
+    write_comfort_log(now, nest_devs, state, decision)
 
     log.info(f"=== Cycle complete — next poll in {decision['poll_interval_mins']} min ===\n")
 
