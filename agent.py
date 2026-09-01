@@ -162,11 +162,6 @@ def is_top_off_window(dt: datetime) -> bool:
     """
     return 21 <= dt.hour < 23
 
-def is_weekend_afternoon_window(dt: datetime) -> bool:
-    """4–6pm on weekends and SRP holidays — eligible TBC charge window
-    when day high has already exceeded 100°F."""
-    return is_weekend_or_holiday(dt) and 16 <= dt.hour < 18
-
 def is_nighttime(dt: datetime) -> bool:
     return dt.hour >= 21 or dt.hour < 5
 
@@ -345,7 +340,6 @@ def run_agent(state: dict, config: dict, history: list[dict]) -> dict:
     pre_peak       = is_pre_peak(now)
     top_off_win    = is_top_off_window(now)
     night          = is_nighttime(now)
-    weekend_pm_win = is_weekend_afternoon_window(now)
     hour_frac      = now.hour + now.minute / 60
 
     battery_pct  = state["battery_pct"]
@@ -506,23 +500,6 @@ def run_agent(state: dict, config: dict, history: list[dict]) -> dict:
         grid_allowed = False
         og = assess_overnight(battery_pct, season)  # informational only
         decisions.append(f"🌙 Overnight idle | battery {battery_pct:.0f}% | margin {og['margin']}kWh | levers idle{hold_note}")
-
-    # ── WEEKEND/HOLIDAY AFTERNOON TBC WINDOW (4–6pm, hot days only) ──────────
-    # Steve 2026-05-09: weekends and SRP holidays are non-peak, but the
-    # battery still wants an afternoon boost on hot days after solar tapers
-    # and before the night cooling load hits. Gate on measured day_high — by
-    # 4pm in Mesa summer the high is essentially locked in.
-    elif weekend_pm_win:
-        thermo_delta = 0
-        day_high_f = state.get("day_record", {}).get("day_high_f", 0)
-        if day_high_f >= 100:
-            lever          = "grid"
-            grid_allowed   = True
-            decisions.append(f"🔌 Weekend/holiday afternoon TBC | day high {day_high_f:.0f}°F ≥ 100 | {battery_pct:.0f}% now")
-        else:
-            lever = "none"
-            grid_allowed = False
-            decisions.append(f"😌 Weekend/holiday afternoon | day high {day_high_f:.0f}°F < 100 | levers idle")
 
     # ── SOLAR WINDOW ─────────────────────────────────────────────────────────
     # Solar-only — no grid trigger here. Pre-peak (12–2pm) backstops if solar
