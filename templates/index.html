@@ -211,7 +211,7 @@
         <table class="table table-sm table-dark table-hover tbl-history mb-0">
           <thead class="table-secondary">
             <tr>
-              <th>Date</th><th>Season</th><th>High °F</th>
+              <th>Date</th><th>Season</th><th>High °F</th><th>Comfort</th>
               <th>Batt Start</th><th>Batt End</th>
               <th>Gross kWh</th><th>Solar kWh</th><th>Net kWh</th>
               <th>Cloud</th><th>Coverage</th>
@@ -223,6 +223,11 @@
               <td>{{ row.date | default('—') }}</td>
               <td>{{ row.season | default('—') }}</td>
               <td>{{ row.day_high_f | default('—') }}</td>
+              <td>
+                {% if row.comfort_score is defined %}
+                  <strong class="{% if row.comfort_score >= 80 %}text-success{% elif row.comfort_score >= 60 %}text-warning{% else %}text-danger{% endif %}">{{ row.comfort_score }}</strong>
+                {% else %}—{% endif %}
+              </td>
               <td>{{ '%.0f%%' | format(row.batt_at_peak_start) if row.batt_at_peak_start is defined else '—' }}</td>
               <td>{{ '%.0f%%' | format(row.batt_at_peak_end)   if row.batt_at_peak_end   is defined else '—' }}</td>
               <td>{{ row.gross_kwh_depleted | default('—') }}</td>
@@ -232,7 +237,7 @@
               <td>{{ '%.0f%%' | format(row.peak_solar_coverage)  if row.peak_solar_coverage   is defined else '—' }}</td>
             </tr>
             {% else %}
-            <tr><td colspan="10" class="text-center text-muted py-3">
+            <tr><td colspan="11" class="text-center text-muted py-3">
               No history yet — data accumulates after the first complete peak cycle
             </td></tr>
             {% endfor %}

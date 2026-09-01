@@ -1003,6 +1003,84 @@ def update_daily_record(state: dict, pwall: dict, dt: datetime) -> dict:
     state["was_in_peak"] = in_pk
     return state
 
+def compute_comfort_score(date_str: str) -> dict | None:
+    """Passive comfort score (0-100) for one day's peak window, from comfort_log.
+
+    PURE MEASUREMENT — drives no decisions. Added 2026-06-01 (Sprint 2 Item 4
+    Step 2) so every change to the agent can be judged against an objective
+    comfort metric before any learning model is built. Penalizes both too-hot
+    (heavier) and too-cold (over-aggressive pre-cool) drift from the comfort
+    baseline, plus worst-moment, time-in-discomfort, volatility, and zone equity.
+
+    Reads the peak rows for date_str directly from comfort_log.csv. Returns None
+    if there aren't enough peak samples to score (e.g. a weekend with no peak).
+    """
+    if not COMFORT_LOG.exists():
+        return None
+    fam_t, fam_s, gst_t, gst_s = [], [], [], []
+    try:
+        with COMFORT_LOG.open() as f:
+            for row in csv.DictReader(f):
+                if not row.get("timestamp", "").startswith(date_str):
+                    continue
+                if row.get("is_peak") != "True":
+                    continue
+                try:
+                    fam_t.append(float(row["family_temp_f"]))
+                    fam_s.append(float(row["family_set_f"]))
+                    gst_t.append(float(row["guest_temp_f"]))
+                    gst_s.append(float(row["guest_temp_f"]) if not row.get("guest_set_f") else float(row["guest_set_f"]))
+                except (ValueError, KeyError):
+                    continue
+    except Exception as e:
+        log.warning(f"comfort score read failed: {e}")
+        return None
+
+    n = len(fam_t)
+    if n < 2:
+        return None
+
+    baseline = DAY_COMFORT  # 76°F — the peak comfort target
+    temps    = fam_t + gst_t
+    above    = [t - baseline for t in temps if t > baseline]
+    below    = [baseline - t for t in temps if t < baseline]
+
+    avg_above = sum(above) / len(above) if above else 0.0
+    avg_below = sum(below) / len(below) if below else 0.0
+    max_above = max((t - baseline for t in temps), default=0.0)
+    max_above = max(0.0, max_above)
+    # Fraction of peak samples more than 2°F above baseline. Was previously a
+    # raw count × hardcoded 30-min cadence (poll_min), deducted unbounded at
+    # 5 pts/hr — which zeroed the whole score on hot days the agent *intends*
+    # to let drift toward the Option B ceiling. Now a bounded 15-pt component
+    # (its intended weight): cadence-independent and not double-weighted by zone.
+    frac_above2 = sum(1 for t in temps if t > baseline + 2) / len(temps)
+    mean = sum(temps) / len(temps)
+    std  = (sum((t - mean) ** 2 for t in temps) / len(temps)) ** 0.5
+    fam_avg = sum(fam_t) / len(fam_t)
+    gst_avg = sum(gst_t) / len(gst_t)
+    zone_diff = abs(fam_avg - gst_avg)
+
+    score = (
+        100
+        - avg_above * 10          # each 1°F too hot costs 10 pts
+        - avg_below * 5           # each 1°F too cold costs 5 pts
+        - max_above * 5           # worst hot moment
+        - frac_above2 * 15        # time above baseline+2°F (capped at 15-pt weight)
+        - std * 3                 # volatility
+        - zone_diff * 5           # zone equity
+    )
+    return {
+        "comfort_score":   round(max(0.0, min(100.0, score)), 1),
+        "cs_avg_above":    round(avg_above, 2),
+        "cs_avg_below":    round(avg_below, 2),
+        "cs_max_above":    round(max_above, 2),
+        "cs_pct_above2":   round(frac_above2 * 100, 1),
+        "cs_std":          round(std, 2),
+        "cs_zone_diff":    round(zone_diff, 2),
+        "cs_samples":      n,
+    }
+
 def maybe_commit_day(state: dict, history: list[dict], dt: datetime) -> tuple[dict, list[dict]]:
     """Commit yesterday's day_record on the first cycle of any new calendar day.
 
@@ -1019,6 +1097,12 @@ def maybe_commit_day(state: dict, history: list[dict], dt: datetime) -> tuple[di
         dr = state.get("day_record", {})
         if dr.get("net_kwh_depleted") is not None:
             dr["date"] = prev_str
+            cs = compute_comfort_score(prev_str)
+            if cs:
+                dr.update(cs)
+                log.info(f"Comfort score for {prev_str}: {cs['comfort_score']} "
+                         f"(avg_above {cs['cs_avg_above']}°F, max {cs['cs_max_above']}°F, "
+                         f"{cs['cs_samples']} peak samples)")
             history.append(dr)
             save_history(history)
             log.info(f"Day record committed: {prev_str} | {dr}")
