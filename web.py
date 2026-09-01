@@ -6,6 +6,7 @@ FastAPI app + APScheduler (replaces cron in Docker).
 import json
 import logging
 import secrets
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -31,12 +32,58 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 _config: dict = {}
 _scheduler    = BackgroundScheduler(timezone="America/Phoenix")
 
+# Single lock shared by the interval poll and every exact-time transition
+# trigger. run_cycle writes to both Nest zones (with a 180s stagger between
+# them) and to the Powerwall — two concurrent cycles would race those writes,
+# so only one cycle may run at a time. A transition firing while a poll is
+# mid-cycle simply waits for it to finish, then runs immediately after.
+_cycle_lock   = threading.Lock()
+
+# Hard daily wall-clock transitions that must fire at the exact second rather
+# than waiting for the next interval poll. run_cycle's own season/weekday/peak
+# logic decides what each one actually does, so we don't encode season here —
+# we just guarantee a cycle runs the instant the clock crosses the boundary.
+#   00:00 — Powerwall → self_consumption
+#   05:00 — night→day comfort (76°F), clear holds
+#   09:00 — winter morning peak end
+#   12:00 — Powerwall → autonomous (TBC); summer pre-cool window opens
+#   20:00 — summer peak end → snap back to 76°F comfort
+#   21:00 — day→night comfort (73°F), clear holds; winter evening peak end
+_TRANSITION_HOURS = (0, 5, 9, 12, 20, 21)
+
+
+def _run_cycle_guarded(trigger: str) -> None:
+    """Run one agent cycle under the shared lock.
+
+    If a cycle is already running (e.g. an interval poll overlapping an
+    exact-time transition), wait for it rather than running concurrently.
+    """
+    with _cycle_lock:
+        try:
+            run_cycle(_config)
+        except Exception as e:
+            log.error(f"Agent cycle error ({trigger}): {e}", exc_info=True)
+
 
 def _agent_job() -> None:
+    """Interval poll. After each cycle, sync the interval to the cadence the
+    decision engine asked for (5/10/15/60 min) — previously computed but never
+    applied, so every poll silently ran at the fixed startup interval."""
+    _run_cycle_guarded("interval")
     try:
-        run_cycle(_config)
+        desired = int(load_state().get("poll_interval_mins", 30))
+        job = _scheduler.get_job("agent")
+        current = job.trigger.interval.total_seconds() / 60 if job else None
+        if job and desired != current:
+            _scheduler.reschedule_job("agent", trigger="interval", minutes=desired)
+            log.info(f"Poll interval adapted → {desired} min (was {current:.0f})")
     except Exception as e:
-        log.error(f"Scheduler agent error: {e}", exc_info=True)
+        log.error(f"Poll-interval adapt error: {e}", exc_info=True)
+
+
+def _transition_job(hour: int) -> None:
+    log.info(f"⏱  Exact-time transition trigger fired at {hour:02d}:00")
+    _run_cycle_guarded(f"transition-{hour:02d}00")
 
 
 @app.on_event("startup")
@@ -49,10 +96,18 @@ def startup() -> None:
     poll_min = int(_config.get("poll_interval_mins", 30))
     _scheduler.add_job(
         _agent_job, "interval", minutes=poll_min, id="agent",
-        max_instances=1, next_run_time=datetime.now(TZ),
+        max_instances=1, coalesce=True, next_run_time=datetime.now(TZ),
     )
+    for h in _TRANSITION_HOURS:
+        _scheduler.add_job(
+            _transition_job, "cron", hour=h, minute=0, second=0,
+            args=[h], id=f"transition-{h:02d}", max_instances=1, coalesce=True,
+        )
     _scheduler.start()
-    log.info(f"APScheduler started — agent runs every {poll_min} minutes")
+    log.info(
+        f"APScheduler started — interval poll every {poll_min} min (self-adapting) "
+        f"+ exact-time triggers at {', '.join(f'{h:02d}:00' for h in _TRANSITION_HOURS)}"
+    )
 
 
 @app.on_event("shutdown")
