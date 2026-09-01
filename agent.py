@@ -319,9 +319,28 @@ def assess_overnight(battery_pct: float, season: str) -> dict:
 # AGENT DECISION ENGINE
 # ═══════════════════════════════════════════════════════════════════════════
 
-def hvac_load_kw(season: str) -> float:
-    """Base HVAC load per zone at comfort temp."""
-    return {"SUMMER_PEAK": 2.6, "SUMMER": 2.0, "WINTER": 1.2}[season]
+def hvac_load_kw(season: str, outside_f: float | None = None) -> float:
+    """Whole-house HVAC load (kW) during peak, temperature-scaled.
+
+    Calibrated 2026-06-01 against 20 days of day_history battery-depletion data
+    + 96 peak comfort_log rows. The previous flat per-zone model (SUMMER 2.0 →
+    4.0 kW for two zones) overestimated real draw by ~4-8×: measured whole-house
+    peak load is ~0.5 kW median on mild days, rising to ~1.3 kW average on
+    105-107°F days (5/11, 5/12). That flat model pinned calc_margin_tier to
+    "Tight" on 65/96 peak rows even with the battery at 70-100% — comfort was
+    only preserved because Option B's ceiling clamped the bogus setback.
+
+    Model: 0.7 kW floor + 0.06 kW per °F above 85°F. Winter unchanged-ish.
+    Returns WHOLE-HOUSE load (both zones), not per-zone — callers multiply by
+    duration, not by zone count.
+    """
+    if season == "WINTER":
+        base = 0.9
+    else:  # SUMMER, SUMMER_PEAK
+        base = 0.7
+    if outside_f is not None and outside_f > 85:
+        base += (outside_f - 85) * 0.06
+    return base
 
 def run_agent(state: dict, config: dict, history: list[dict]) -> dict:
     """
@@ -363,10 +382,12 @@ def run_agent(state: dict, config: dict, history: list[dict]) -> dict:
     }
     effective_comfort = (zone_baselines["family"] + zone_baselines["guest"]) / 2
 
-    # Hold load extra — extra kW vs schedule default
-    hvac_base = hvac_load_kw(season)
+    # Whole-house HVAC load, temperature-scaled (calibrated 2026-06-01).
+    hvac_base = hvac_load_kw(season, outside_f)
+    # Hold load extra — extra kW vs schedule default. hvac_base is whole-house,
+    # so split per zone (÷2) before scaling each zone's hold delta.
     hold_load_extra = sum(
-        max(0, (default_comfort - zone_baselines[z]) * hvac_base * 0.05)
+        max(0, (default_comfort - zone_baselines[z]) * (hvac_base / 2) * 0.05)
         for z in ("family", "guest")
     )
 
@@ -385,12 +406,11 @@ def run_agent(state: dict, config: dict, history: list[dict]) -> dict:
     batt_low    = battery_pct <= batt_floor + 5
     batt_good   = battery_pct >= target_pp
 
-    # Total load at a given delta from zone baselines
+    # Whole-house load at a given setback delta from baseline. hvac_base is
+    # already whole-house (both zones), so do NOT sum over zones. A positive
+    # delta (warmer setpoint) reduces load ~5%/°F.
     def total_load(delta: float) -> float:
-        return sum(
-            max(0.3, hvac_base * (1 + delta * 0.05))
-            for _ in ("family", "guest")
-        )
+        return max(0.3, hvac_base * (1 + delta * 0.05))
 
     decisions     = []
     thermo_delta  = 0       # °F above/below each zone's baseline
