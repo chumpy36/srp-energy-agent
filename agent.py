@@ -61,12 +61,19 @@ TZ = ZoneInfo("America/Phoenix")   # Mesa AZ — no DST
 BATTERY_KWH   = 13.5   # Powerwall 3 usable capacity
 BATTERY_FLOOR = 15     # % — never drain below this
 
-# Comfort setpoints
+# Comfort setpoints — cooling (thermostats in COOL)
 DAY_COMFORT   = 76     # 5am–9pm
 NIGHT_COMFORT = 73     # 9pm–5am
 MAX_SETBACK   = 4      # °F above baseline, normal peak
 CRIT_SETBACK  = 6      # °F above baseline, critical
 MAX_PRECOOL   = 5      # °F below baseline, pre-peak
+
+# Comfort setpoints — heating (thermostats in HEAT; Steve 2026-12-06).
+# Heat pump, so heating draws on the battery exactly like cooling does.
+# A "setback" in heat mode LOWERS the setpoint; pre-conditioning RAISES it.
+HEAT_DAY_COMFORT   = 70   # 5am–9pm
+HEAT_NIGHT_COMFORT = 68   # 9pm–5am
+MAX_PREHEAT        = 2    # °F above baseline before a winter peak (→ 72°F)
 
 # SRP Customer Generation Plan peak windows (weekdays only; weekends always off-peak)
 # Season determined by month:
@@ -115,10 +122,33 @@ PEAK_END_TARGET_MAX      = 28
 TARGET_LOWER_AFTER_DAYS  = 5     # days in a row on plan before lowering 1 pt
 PROFILE_LEARN_RATE       = 0.2   # how far each day moves the typical day
 REVIEW_KEEP              = 120   # reviews/changes kept in learned_params.json
-# Starting typical day = June 2026 weekday peak averages (measured).
-DEFAULT_LOAD_PROFILE_KW  = {14: 2.58, 15: 2.93, 16: 2.51, 17: 2.24, 18: 2.31, 19: 2.13}
-DEFAULT_SOLAR_PROFILE_KW = {14: 3.46, 15: 2.49, 16: 1.34, 17: 0.37, 18: 0.18, 19: 0.01}
-PROFILE_REF_HIGH_F       = 106   # approx. typical June weekday high behind the profile
+# The three SRP peak windows the planner manages (weekdays only). Winter
+# (Steve 2026-12-06) uses the same planner with the thermostats in HEAT.
+PEAKS = {
+    "summer":    {"start": 14, "end": 20, "label": "2–8pm"},
+    "winter_am": {"start": 5,  "end": 9,  "label": "5–9am"},
+    "winter_pm": {"start": 17, "end": 21, "label": "5–9pm"},
+}
+# Starting typical day per peak (hourly kW at the comfort setpoint, solar kW).
+# Summer = June 2026 weekday averages (measured). Winter = first estimates for
+# a heat pump in Mesa (no winter data extracted yet); the daily review
+# replaces them with measured values within a few weeks.
+DEFAULT_PROFILES = {
+    "summer": {
+        "load":  {14: 2.58, 15: 2.93, 16: 2.51, 17: 2.24, 18: 2.31, 19: 2.13},
+        "solar": {14: 3.46, 15: 2.49, 16: 1.34, 17: 0.37, 18: 0.18, 19: 0.01},
+    },
+    "winter_am": {
+        "load":  {5: 2.5, 6: 2.6, 7: 2.3, 8: 1.8},
+        "solar": {5: 0.0, 6: 0.0, 7: 0.2, 8: 1.2},
+    },
+    "winter_pm": {
+        "load":  {17: 1.6, 18: 2.0, 19: 2.2, 20: 2.3},
+        "solar": {17: 0.2, 18: 0.0, 19: 0.0, 20: 0.0},
+    },
+}
+PROFILE_REF_HIGH_F       = 106   # approx. typical June weekday high behind the summer profile
+WINTER_TOPOFF_HOURS      = (3, 5)  # winter weekdays: TBC grid top-off before the 5am peak
 PROFILE_PRIOR_HRS        = 1.0   # weight of the forecast-based prior, in hours of data
 PLAN_STEP_HRS            = 0.25  # simulation / plan time step
 NON_HVAC_KW              = 0.5   # house load that a setback does not reduce
@@ -225,8 +255,43 @@ def early_topoff_due(dt: datetime, battery_pct: float) -> bool:
 def is_nighttime(dt: datetime) -> bool:
     return dt.hour >= 21 or dt.hour < 5
 
-def comfort_temp(dt: datetime) -> int:
+def comfort_temp(dt: datetime, mode: str = "COOL") -> int:
+    """Comfort setpoint for the time of day and thermostat mode."""
+    if mode == "HEAT":
+        return HEAT_NIGHT_COMFORT if is_nighttime(dt) else HEAT_DAY_COMFORT
     return NIGHT_COMFORT if is_nighttime(dt) else DAY_COMFORT
+
+def house_hvac_mode(nest_devs: dict, dt: datetime) -> str:
+    """HEAT or COOL, from what the thermostats are actually set to.
+
+    Thermostats in ECO are ignored. If they disagree or are OFF/HEATCOOL,
+    fall back to the season (winter → HEAT, otherwise COOL).
+    """
+    modes = {d.get("hvac_mode") for d in (nest_devs or {}).values() if not d.get("eco_active")}
+    if modes == {"HEAT"}:
+        return "HEAT"
+    if modes == {"COOL"}:
+        return "COOL"
+    return "HEAT" if get_season(dt.month) == "WINTER" else "COOL"
+
+def current_peak(dt: datetime) -> str | None:
+    """Key into PEAKS for the peak window dt falls in, or None."""
+    if not is_peak(dt):
+        return None
+    if get_season(dt.month) == "WINTER":
+        return "winter_am" if dt.hour < 12 else "winter_pm"
+    return "summer"
+
+def winter_morning_topoff(dt: datetime) -> bool:
+    """Winter weekdays 3–5am: grid top-off before the 5am peak (Steve 2026-12-06).
+
+    Overnight the Powerwall runs on battery (self-consumption) while the heat
+    pump holds the night setpoint, so it reaches the 5am peak partly drained.
+    TBC mode for these two off-peak hours lets Tesla refill it first.
+    """
+    start, end = WINTER_TOPOFF_HOURS
+    return (get_season(dt.month) == "WINTER" and not is_weekend_or_holiday(dt)
+            and start <= dt.hour < end)
 
 def get_peak_sub_phase(dt: datetime) -> str | None:
     """Classify the current sub-phase within a peak window."""
@@ -366,25 +431,42 @@ def peak_setback_ceiling(dt: datetime) -> int:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def default_learned_params() -> dict:
-    """Starting point for the self-tuning peak planner (Steve 2026-12-06)."""
+    """Starting point for the self-tuning peak planner (Steve 2026-12-06).
+
+    One 8pm/9am/9pm battery target and one typical-day profile per peak
+    window (summer 2–8pm, winter 5–9am, winter 5–9pm), each learned
+    separately by the daily review.
+    """
     return {
-        "end_target_pct":   PEAK_END_TARGET_DEFAULT,
-        "load_profile_kw":  {str(h): v for h, v in DEFAULT_LOAD_PROFILE_KW.items()},
-        "solar_profile_kw": {str(h): v for h, v in DEFAULT_SOLAR_PROFILE_KW.items()},
-        "reviews":          [],
-        "changes":          [],
-        "created":          datetime.now(TZ).date().isoformat(),
+        "end_target_pct": {k: PEAK_END_TARGET_DEFAULT for k in PEAKS},
+        "profiles": {
+            k: {"load":  {str(h): v for h, v in p["load"].items()},
+                "solar": {str(h): v for h, v in p["solar"].items()}}
+            for k, p in DEFAULT_PROFILES.items()
+        },
+        "reviews": [],
+        "changes": [],
+        "created": datetime.now(TZ).date().isoformat(),
     }
 
 def load_learned_params() -> dict:
     params = default_learned_params()
     if LEARNED_FILE.exists():
         try:
-            params.update(json.loads(LEARNED_FILE.read_text()))
+            saved = json.loads(LEARNED_FILE.read_text())
+            for k in ("reviews", "changes", "created"):
+                if k in saved:
+                    params[k] = saved[k]
+            if isinstance(saved.get("end_target_pct"), dict):
+                params["end_target_pct"].update(saved["end_target_pct"])
+            for key, prof in (saved.get("profiles") or {}).items():
+                if key in params["profiles"]:
+                    params["profiles"][key]["load"].update(prof.get("load", {}))
+                    params["profiles"][key]["solar"].update(prof.get("solar", {}))
         except Exception as e:
             log.warning(f"learned_params.json unreadable, using defaults: {e}")
-    t = params.get("end_target_pct", PEAK_END_TARGET_DEFAULT)
-    params["end_target_pct"] = max(PEAK_END_TARGET_MIN, min(PEAK_END_TARGET_MAX, t))
+    for k, t in params["end_target_pct"].items():
+        params["end_target_pct"][k] = max(PEAK_END_TARGET_MIN, min(PEAK_END_TARGET_MAX, t))
     return params
 
 def save_learned_params(params: dict) -> None:
@@ -393,43 +475,51 @@ def save_learned_params(params: dict) -> None:
     params["changes"] = params.get("changes", [])[-REVIEW_KEEP:]
     LEARNED_FILE.write_text(json.dumps(params, indent=2, default=str))
 
-def peak_samples_for(samples: list[dict], day: date, until: datetime) -> list[dict]:
-    """Measured reads from 2pm on `day` up to `until`, peak hours only.
+def peak_samples_for(samples: list[dict], day: date, until: datetime, key: str) -> list[dict]:
+    """Measured reads inside peak window `key` on `day`, up to `until`.
 
     samples: [{"t", "load", "solar", "batt", "delta"}, ...] from state.json.
-    Pre-peak reads are excluded so pre-cool load doesn't leak in.
+    Pre-peak reads are excluded so pre-conditioning load doesn't leak in.
     """
+    start, end = PEAKS[key]["start"], PEAKS[key]["end"]
     rows = []
     for s in samples or []:
         try:
             t = datetime.fromisoformat(s["t"])
         except (KeyError, ValueError):
             continue
-        if t.date() == day and 14 <= t.hour < 20 and t <= until:
+        if t.date() == day and start <= t.hour < end and t <= until:
             rows.append({**s, "dt": t})
     return rows
 
 def baseline_load(load_kw: float, delta: float) -> float:
-    """Undo the effect of a setback: what the load would have been at 76°F."""
+    """Undo the effect of a setback: what the load would have been at the
+    comfort setpoint (works the same for heating and cooling)."""
     cut = max(0.3, 1 - SETBACK_LOAD_CUT * max(0.0, delta or 0))
     return NON_HVAC_KW + max(0.0, load_kw - NON_HVAC_KW) / cut
 
-def peak_scales(rows: list[dict], now: datetime, season: str, forecast_f: float,
-                params: dict) -> dict:
-    """Today's load and solar compared with the learned typical peak day.
+def peak_prior_load(key: str, season: str, forecast_f: float) -> float:
+    """Load scale before any of today's peak has been measured.
 
-    Prior (no data yet): load scaled by the forecast high vs the profile's
-    reference high; solar 1.0. Then measured ÷ profile over the reads so far,
-    blended by hours elapsed so one hot or cloudy half-hour doesn't swing the
-    whole projection. Measured load is converted back to its 76°F equivalent
-    first, so a setback doesn't make tomorrow look cooler than it is.
+    Summer: forecast high vs the profile's reference high. Winter: 1.0
+    (the learned profile already reflects typical winter mornings/evenings).
     """
-    lp = params["load_profile_kw"]
-    sp = params["solar_profile_kw"]
-    prior_load = hvac_load_kw(season, forecast_f) / hvac_load_kw(season, PROFILE_REF_HIGH_F)
-    elapsed = max(0.0, now.hour + now.minute / 60 - 14)
+    if key == "summer":
+        return hvac_load_kw(season, forecast_f) / hvac_load_kw(season, PROFILE_REF_HIGH_F)
+    return 1.0
+
+def peak_scales(rows: list[dict], now: datetime, key: str, prior_load: float, params: dict) -> dict:
+    """Today's load and solar compared with the learned typical peak.
+
+    Measured ÷ profile over the reads so far, blended with the prior by hours
+    elapsed so one heavy or cloudy half-hour doesn't swing the projection.
+    Measured load is converted back to its comfort-setpoint equivalent first.
+    """
+    prof = params["profiles"][key]
+    lp, sp = prof["load"], prof["solar"]
+    elapsed = max(0.0, now.hour + now.minute / 60 - PEAKS[key]["start"])
     if len(rows) < 3 or elapsed < 0.4:
-        return {"load": prior_load, "solar": 1.0, "src": "forecast prior"}
+        return {"load": prior_load, "solar": 1.0, "src": "prior"}
     meas_load  = sum(baseline_load(r["load"], r.get("delta", 0)) for r in rows) / len(rows)
     meas_solar = sum(r["solar"] for r in rows) / len(rows)
     prof_load  = sum(lp[str(r["dt"].hour)] for r in rows) / len(rows)
@@ -443,17 +533,17 @@ def peak_scales(rows: list[dict], now: datetime, season: str, forecast_f: float,
     return {"load": load_scale, "solar": solar_scale,
             "src": f"{len(rows)} peak reads, {elapsed:.1f}h"}
 
-def simulate_peak(start_h: float, soc: float, plan, scales: dict, params: dict) -> dict:
-    """Step the battery forward to 8pm under a setback plan.
+def simulate_peak(start_h: float, end_h: float, soc: float, plan, scales: dict, prof: dict) -> dict:
+    """Step the battery forward to the end of the peak under a setback plan.
 
-    plan(hour_frac) → °F above baseline. Solar above the house load refills
-    the battery (capped at 100%) — the AC can lean on the battery while the
-    sun is strong because the sun puts it back.
+    plan(hour_frac) → °F of setback (in the energy-saving direction). Solar
+    above the house load refills the battery (capped at 100%) — the HVAC can
+    lean on the battery while the sun is strong because the sun puts it back.
     """
-    lp, sp = params["load_profile_kw"], params["solar_profile_kw"]
+    lp, sp = prof["load"], prof["solar"]
     t, min_soc, degree_hrs, max_d, hot_hrs = start_h, soc, 0.0, 0, 0.0
-    while t < 20.0 - 1e-9:
-        dt_h  = min(PLAN_STEP_HRS, 20.0 - t)
+    while t < end_h - 1e-9:
+        dt_h  = min(PLAN_STEP_HRS, end_h - t)
         hr    = str(int(t))
         d     = plan(t)
         cut   = max(0.3, 1 - SETBACK_LOAD_CUT * d)
@@ -469,42 +559,44 @@ def simulate_peak(start_h: float, soc: float, plan, scales: dict, params: dict) 
     return {"end_soc": soc, "min_soc": min_soc, "degree_hrs": degree_hrs,
             "max_d": max_d, "hot_hrs": hot_hrs}
 
-def comfort_cost(sim: dict) -> float:
+def comfort_cost(sim: dict, hours: float) -> float:
     """Expected comfort-score loss of a plan, using the dashboard score's own
-    weights: 10 pts per °F of average overheat (over the 6h peak), 5 per °F
-    of worst moment, up to 15 for time spent > +2°F."""
-    return sim["degree_hrs"] / 6 * 10 + sim["max_d"] * 5 + sim["hot_hrs"] / 6 * 15
+    weights: 10 pts per °F of average discomfort over the peak, 5 per °F of
+    worst moment, up to 15 for time spent more than 2°F off."""
+    return sim["degree_hrs"] / hours * 10 + sim["max_d"] * 5 + sim["hot_hrs"] / hours * 15
 
-def plan_peak(now: datetime, soc: float, scales: dict, params: dict) -> dict:
-    """Most comfortable plan that still ends peak at the target.
+def plan_peak(now: datetime, key: str, soc: float, scales: dict, params: dict) -> dict:
+    """Most comfortable plan that still ends the peak at its battery target.
 
-    Candidates: hold 76°F until time T, then a setback of d °F to 8pm
-    (T from now to 7:45pm, d 1–6), plus "never set back". Feasible plans end
-    at ≥ end_target_pct and never dip within 2% of the floor. The cheapest
-    by comfort_cost wins; its setback for right now is applied. This puts
-    setbacks at the last responsible moment — typically as solar fades —
-    instead of the moment the arithmetic first looks tight.
+    Candidates: hold the comfort setpoint until time T, then a setback of d
+    °F to the end of the peak (T in 15-min steps, d 1–6), plus "never set
+    back". Feasible plans end at ≥ the target and never dip within 2% of the
+    floor. The cheapest by comfort_cost wins; its setback for right now is
+    applied. Setbacks land at the last responsible moment.
     """
+    end    = float(PEAKS[key]["end"])
+    hours  = float(PEAKS[key]["end"] - PEAKS[key]["start"])
+    prof   = params["profiles"][key]
     start  = now.hour + now.minute / 60
-    target = params["end_target_pct"]
+    target = params["end_target_pct"][key]
     best   = None
     times  = [start]
     t = math.floor(start / PLAN_STEP_HRS + 1) * PLAN_STEP_HRS
-    while t < 20.0 - 1e-9:
+    while t < end - 1e-9:
         times.append(t)
         t += PLAN_STEP_HRS
-    candidates = [(20.0, 0)] + [(T, d) for T in times for d in range(1, CRIT_SETBACK + 1)]
+    candidates = [(end, 0)] + [(T, d) for T in times for d in range(1, CRIT_SETBACK + 1)]
     for T, d in candidates:
-        sim = simulate_peak(start, soc, lambda h, T=T, d=d: d if h >= T - 1e-9 else 0, scales, params)
+        sim = simulate_peak(start, end, soc, lambda h, T=T, d=d: d if h >= T - 1e-9 else 0, scales, prof)
         if sim["end_soc"] < target or sim["min_soc"] < BATTERY_FLOOR + 2:
             continue
-        cost = comfort_cost(sim)
+        cost = comfort_cost(sim, hours)
         if best is None or cost < best["cost"] - 1e-9:
             best = {"T": T, "d": d, "cost": cost, **sim}
     if best is None:
-        sim = simulate_peak(start, soc, lambda h: CRIT_SETBACK, scales, params)
+        sim = simulate_peak(start, end, soc, lambda h: CRIT_SETBACK, scales, prof)
         return {"now_delta": CRIT_SETBACK, "feasible": False, "T": start, "d": CRIT_SETBACK,
-                "cost": comfort_cost(sim), **sim}
+                "cost": comfort_cost(sim, hours), **sim}
     best["now_delta"] = best["d"] if best["T"] <= start + 1e-9 else 0
     best["feasible"]  = True
     return best
@@ -518,7 +610,7 @@ def rate_limit_setback(target: int, prev: int) -> int:
     return target
 
 def budget_tier(delta: int) -> dict:
-    """Dashboard label/color for a chosen summer-peak setback."""
+    """Dashboard label/color for a chosen peak setback."""
     if delta <= 0: return {"setback": delta, "label": "Ample",       "color": "GREEN"}
     if delta == 1: return {"setback": delta, "label": "Comfortable", "color": "YELLOW"}
     if delta == 2: return {"setback": delta, "label": "Cautious",    "color": "YELLOW"}
@@ -526,36 +618,46 @@ def budget_tier(delta: int) -> dict:
     if delta == 4: return {"setback": delta, "label": "Tight",       "color": "RED"}
     return              {"setback": delta, "label": "Critical",    "color": "RED"}
 
+def clock(h: float) -> str:
+    """15.25 → '3:15pm'."""
+    hh, mm = int(h), int(round((h % 1) * 60))
+    if mm == 60:
+        hh, mm = hh + 1, 0
+    return f"{hh % 12 or 12}:{mm:02d}{'am' if hh < 12 else 'pm'}"
+
 # ═══════════════════════════════════════════════════════════════════════════
 # DAILY PEAK REVIEW  (self-tuning, Steve 2026-12-06)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def review_peak_day(state: dict, params: dict, day: date, now: datetime) -> dict | None:
-    """After a summer peak: what went right, what went wrong, and adjust.
+def review_peak_day(state: dict, params: dict, day: date, now: datetime,
+                    key: str, mode: str) -> dict | None:
+    """After a peak: what went right, what went wrong, and adjust.
 
-    Learns two things, within limits, and records every change:
-      1. The typical hourly load (at 76°F) and solar shape — nudged 20% toward
-         what was measured today, so a hotter house or a sunnier month moves
-         the projection.
-      2. The 8pm battery target (default 20%, limits 18–28%) — raised 1 point
-         after a day that ran lower than planned; lowered 1 point after five
-         straight days that landed on plan.
+    Learns two things per peak window, within limits, and records every change:
+      1. The typical hourly load (at the comfort setpoint) and solar shape —
+         nudged 20% toward what was measured today.
+      2. The end-of-peak battery target (default 20%, limits 18–28%) — raised
+         1 point after a day that ran lower than planned; lowered 1 point
+         after five straight days on plan.
     """
-    rows = peak_samples_for(state.get("power_samples", []), day, now)
+    rows = peak_samples_for(state.get("power_samples", []), day, now, key)
     if len(rows) < 6:
         return None
-    forecast = state.get("peak_forecast", {})
-    if forecast.get("date") != day.isoformat():
-        forecast = {}
-    target   = params["end_target_pct"]
+    spec     = PEAKS[key]
+    fkey     = f"{day.isoformat()}:{key}"
+    forecast = (state.get("peak_forecasts") or {}).get(fkey, {})
+    target   = params["end_target_pct"][key]
     start_b  = rows[0].get("batt")
     end_b    = rows[-1].get("batt")
     min_b    = min((r.get("batt") for r in rows if r.get("batt") is not None), default=None)
     deltas   = [r.get("delta", 0) or 0 for r in rows]
     avg_d    = sum(deltas) / len(deltas)
     max_d    = max(deltas)
-    first_up = next((r["dt"].strftime("%H:%M") for r in rows if (r.get("delta") or 0) > 0), None)
-    score    = compute_comfort_score(day.isoformat())
+    first_up = next((r["dt"] for r in rows if (r.get("delta") or 0) > 0), None)
+    late_h   = spec["start"] + (spec["end"] - spec["start"]) / 2
+    base     = HEAT_DAY_COMFORT if mode == "HEAT" else DAY_COMFORT
+    score    = compute_comfort_score(day.isoformat(), baseline=base, heat=(mode == "HEAT"),
+                                     hours=(spec["start"], spec["end"]))
     right, wrong, changes = [], [], []
 
     # ── Battery outcome vs plan ──────────────────────────────────────────
@@ -563,42 +665,42 @@ def review_peak_day(state: dict, params: dict, day: date, now: datetime) -> dict
         if min_b is not None and min_b < target - 3:
             wrong.append(f"battery fell to {min_b:.0f}% (target {target}%): projection too optimistic")
         elif end_b > target + 10 and avg_d > 0.5:
-            wrong.append(f"ended at {end_b:.0f}% with avg +{avg_d:.1f}°F: comfort given up with "
+            wrong.append(f"ended at {end_b:.0f}% with avg {avg_d:.1f}°F setback: comfort given up with "
                          f"{(end_b - target) / 100 * BATTERY_KWH:.1f}kWh unused")
         elif end_b >= target - 3:
             right.append(f"ended at {end_b:.0f}% vs target {target}%")
         if forecast.get("end_soc_pred") is not None:
             err = end_b - forecast["end_soc_pred"]
             (right if abs(err) <= 5 else wrong).append(
-                f"2pm forecast {forecast['end_soc_pred']:.0f}% at 8pm, actual {end_b:.0f}% ({err:+.0f})")
+                f"forecast at {forecast.get('at')} said {forecast['end_soc_pred']:.0f}%, actual {end_b:.0f}% ({err:+.0f})")
     if max_d == 0:
-        right.append("held 76°F through the whole peak")
+        right.append(f"held {base}°F through the whole peak")
     elif first_up:
-        (right if first_up >= "16:30" else wrong).append(
-            f"first setback at {first_up}, max +{max_d}°F")
+        first_h = first_up.hour + first_up.minute / 60
+        (right if first_h >= late_h else wrong).append(
+            f"first setback at {clock(first_h)}, max {max_d}°F")
     if score:
         (right if score["comfort_score"] >= 90 else wrong).append(
             f"comfort score {score['comfort_score']:.0f}")
 
-    # ── Learn the typical day (76°F-equivalent load, solar) ─────────────────
+    # ── Learn the typical peak (comfort-setpoint load, solar) ───────────────
+    prof = params["profiles"][key]
     by_hour: dict[int, list[dict]] = {}
     for r in rows:
         by_hour.setdefault(r["dt"].hour, []).append(r)
     for h, hr_rows in by_hour.items():
         if len(hr_rows) < 2:
             continue
-        key = str(h)
+        hk = str(h)
         m_load  = sum(baseline_load(r["load"], r.get("delta", 0)) for r in hr_rows) / len(hr_rows)
         m_solar = sum(r["solar"] for r in hr_rows) / len(hr_rows)
-        old_l, old_s = params["load_profile_kw"][key], params["solar_profile_kw"][key]
-        new_l = round(min(10.0, max(0.3, old_l + PROFILE_LEARN_RATE * (m_load - old_l))), 2)
-        new_s = round(min(6.5, max(0.0, old_s + PROFILE_LEARN_RATE * (m_solar - old_s))), 2)
-        params["load_profile_kw"][key]  = new_l
-        params["solar_profile_kw"][key] = new_s
-    changes.append("typical-day profile nudged 20% toward today")
+        old_l, old_s = prof["load"][hk], prof["solar"][hk]
+        prof["load"][hk]  = round(min(10.0, max(0.3, old_l + PROFILE_LEARN_RATE * (m_load - old_l))), 2)
+        prof["solar"][hk] = round(min(6.5, max(0.0, old_s + PROFILE_LEARN_RATE * (m_solar - old_s))), 2)
+    changes.append("typical-peak profile nudged 20% toward today")
 
-    # ── Adjust the 8pm target, within limits ──────────────────────────────
-    recent = params.get("reviews", [])[-(TARGET_LOWER_AFTER_DAYS - 1):]
+    # ── Adjust the end-of-peak target, within limits ──────────────────────
+    recent = [r for r in params.get("reviews", []) if r.get("peak") == key][-(TARGET_LOWER_AFTER_DAYS - 1):]
     on_plan_today = (min_b is not None and min_b >= target - 3 and end_b is not None
                      and (forecast.get("end_soc_pred") is None
                           or abs(end_b - forecast["end_soc_pred"]) <= 5))
@@ -609,16 +711,19 @@ def review_peak_day(state: dict, params: dict, day: date, now: datetime) -> dict
           and all(r.get("on_plan") for r in recent)):
         new_target = max(PEAK_END_TARGET_MIN, target - 1)
     if new_target != target:
-        changes.append(f"8pm target {target}% → {new_target}%")
-        params["changes"].append({"date": day.isoformat(), "end_target_pct": [target, new_target],
+        changes.append(f"{spec['label']} end target {target}% → {new_target}%")
+        params["changes"].append({"date": day.isoformat(), "peak": key,
+                                  "end_target_pct": [target, new_target],
                                   "why": "ran lower than planned" if new_target > target
                                          else f"{TARGET_LOWER_AFTER_DAYS} days on plan"})
-        params["end_target_pct"] = new_target
+        params["end_target_pct"][key] = new_target
 
     review = {
-        "date": day.isoformat(), "start_batt": start_b, "end_batt": end_b, "min_batt": min_b,
-        "target": target, "forecast_end": forecast.get("end_soc_pred"),
-        "avg_setback": round(avg_d, 2), "max_setback": max_d, "first_setback": first_up,
+        "date": day.isoformat(), "peak": key, "mode": mode,
+        "start_batt": start_b, "end_batt": end_b, "min_batt": min_b, "target": target,
+        "forecast_end": forecast.get("end_soc_pred"),
+        "avg_setback": round(avg_d, 2), "max_setback": max_d,
+        "first_setback": first_up.strftime("%H:%M") if first_up else None,
         "comfort_score": score["comfort_score"] if score else None,
         "on_plan": on_plan_today, "right": right, "wrong": wrong, "changes": changes,
     }
@@ -689,18 +794,22 @@ def run_agent(state: dict, config: dict, history: list[dict],
     top_off_win    = is_top_off_window(now)
     night          = is_nighttime(now)
     hour_frac      = now.hour + now.minute / 60
+    # HEAT or COOL, from the thermostats (Steve 2026-12-06). In HEAT a setback
+    # lowers the setpoint, so every "+d°F setback" is applied as base − d.
+    hvac_mode      = state.get("hvac_mode") or ("HEAT" if season == "WINTER" else "COOL")
+    direction      = -1 if hvac_mode == "HEAT" else 1
 
     battery_pct  = state["battery_pct"]
     outside_f    = state["outside_temp_f"]
     solar_kw     = state.get("solar_kw", calc_solar_kw(hour_frac, outside_f))
     forecast_f   = state.get("forecast_temp_f", outside_f)
     hold_state   = state.get("hold_state", {
-        "family": {"type": "agent", "held_temp": comfort_temp(now)},
-        "guest":  {"type": "agent", "held_temp": comfort_temp(now)},
+        "family": {"type": "agent", "held_temp": comfort_temp(now, hvac_mode)},
+        "guest":  {"type": "agent", "held_temp": comfort_temp(now, hvac_mode)},
     })
 
     # Baseline comfort
-    default_comfort = comfort_temp(now)
+    default_comfort = comfort_temp(now, hvac_mode)
 
     # Per-zone baselines (held temp or schedule default)
     zone_baselines = {
@@ -756,7 +865,10 @@ def run_agent(state: dict, config: dict, history: list[dict],
     today_str     = now.date().isoformat()
     early_topoff  = (state.get("early_topoff_date") == today_str and now.hour < 12) \
                     or early_topoff_due(now, battery_pct)
-    powerwall_mode = "autonomous" if (12 <= now.hour < 24 or early_topoff) else "self_consumption"
+    # Steve 2026-12-06: winter weekdays 3–5am also run TBC so Tesla refills the
+    # battery (off-peak) before the 5am peak instead of starting it drained.
+    winter_topoff  = winter_morning_topoff(now)
+    powerwall_mode = "autonomous" if (12 <= now.hour < 24 or early_topoff or winter_topoff) else "self_consumption"
     margin_tier   = {"setback": 0, "label": "Ample", "color": "GREEN"}
     peak_plan     = None
     if learned is None:
@@ -774,79 +886,92 @@ def run_agent(state: dict, config: dict, history: list[dict],
         grid_allowed = False
         lever        = "temp"
 
-        if sub_phase in ("solar_supported_peak", "solar_gone_peak"):
-            # Comfort-first planner, Option A (Steve 2026-12-06): no grid during peak.
-            rows   = peak_samples_for(state.get("power_samples", []), now.date(), now)
-            scales = peak_scales(rows, now, season, forecast_f, learned)
-            plan   = plan_peak(now, battery_pct, scales, learned)
+        # Comfort-first planner, Option A (Steve 2026-12-06): no grid during
+        # peak. Same planner for the summer 2–8pm peak (COOL) and the winter
+        # 5–9am / 5–9pm peaks (HEAT); only the direction of a setback differs.
+        pkey   = current_peak(now)
+        p_end  = clock(PEAKS[pkey]["end"])
+        rows   = peak_samples_for(state.get("power_samples", []), now.date(), now, pkey)
+        scales = peak_scales(rows, now, pkey, peak_prior_load(pkey, season, forecast_f), learned)
+        plan   = plan_peak(now, pkey, battery_pct, scales, learned)
+        target = learned["end_target_pct"][pkey]
 
-            last = state.get("last_decision") or {}
-            # Setback in effect last cycle; at the first peak read start from 0
-            # (pre-cool deltas are negative) so the first step is also ≤ +2°F.
-            prev_delta = (last.get("thermo_delta", 0)
-                          if last.get("is_peak") and str(last.get("timestamp", ""))[:10] == today_str
-                          else 0)
-            if batt_low:
-                thermo_delta = CRIT_SETBACK
-            else:
-                thermo_delta = rate_limit_setback(plan["now_delta"], prev_delta)
-            margin_tier = budget_tier(thermo_delta)
-            peak_plan   = {
-                "end_soc_pred": round(plan["end_soc"], 1), "min_soc_pred": round(plan["min_soc"], 1),
-                "plan_T": plan["T"], "plan_d": plan["d"], "feasible": plan["feasible"],
-                "target": learned["end_target_pct"], "load_scale": round(scales["load"], 3),
-                "solar_scale": round(scales["solar"], 3),
-            }
+        last = state.get("last_decision") or {}
+        # Setback in effect last cycle, same peak today; at the first read of a
+        # peak start from 0 (pre-conditioning deltas are negative) so the first
+        # step is also ≤ 2°F.
+        prev_delta = (max(0, last.get("thermo_delta", 0) or 0)
+                      if last.get("is_peak") and last.get("peak_key") == pkey
+                      and str(last.get("timestamp", ""))[:10] == today_str
+                      else 0)
+        if batt_low:
+            thermo_delta = CRIT_SETBACK
+        else:
+            thermo_delta = rate_limit_setback(plan["now_delta"], prev_delta)
+        margin_tier = budget_tier(thermo_delta)
+        peak_plan   = {
+            "peak": pkey, "end_soc_pred": round(plan["end_soc"], 1),
+            "min_soc_pred": round(plan["min_soc"], 1), "plan_T": plan["T"], "plan_d": plan["d"],
+            "feasible": plan["feasible"], "target": target,
+            "load_scale": round(scales["load"], 3), "solar_scale": round(scales["solar"], 3),
+        }
 
-            indoor = state.get("indoor_temps", {})
-            indoor_note = " | inside " + ", ".join(
-                f"{z} {indoor[z]:.0f}°F" for z in ("family", "guest") if indoor.get(z) is not None
-            ) if indoor else ""
-            if plan["feasible"] and plan["d"] == 0:
-                plan_txt = "hold 76°F to 8pm"
-            elif plan["feasible"]:
-                th, tm = int(plan["T"]), int(round((plan["T"] % 1) * 60))
-                plan_txt = f"hold until {th % 12 or 12}:{tm:02d}pm, then +{plan['d']}°F"
-            else:
-                plan_txt = f"no plan reaches {learned['end_target_pct']}% — max setback"
+        word   = "cooler" if hvac_mode == "HEAT" else "warmer"
+        indoor = state.get("indoor_temps", {})
+        indoor_note = " | inside " + ", ".join(
+            f"{z} {indoor[z]:.0f}°F" for z in ("family", "guest") if indoor.get(z) is not None
+        ) if indoor else ""
+        if plan["feasible"] and plan["d"] == 0:
+            plan_txt = f"hold {default_comfort}°F to {p_end}"
+        elif plan["feasible"]:
+            plan_txt = f"hold {default_comfort}°F until {clock(plan['T'])}, then {plan['d']}°F {word}"
+        else:
+            plan_txt = f"no plan reaches {target}% — max setback"
+        decisions.append(
+            f"{'🔥' if hvac_mode == 'HEAT' else '☀️ '} Peak plan ({hvac_mode.lower()}, {PEAKS[pkey]['label']}): {plan_txt} | "
+            f"battery {battery_pct:.0f}% → {plan['end_soc']:.0f}% at {p_end} (target {target}%, "
+            f"low {plan['min_soc']:.0f}%) | load ×{scales['load']:.2f}, solar ×{scales['solar']:.2f} vs typical "
+            f"({scales['src']}) | now {state.get('load_kw', 0):.1f}kW load/{solar_kw:.1f}kW solar, "
+            f"out {outside_f:.0f}°F{indoor_note} → {margin_tier['label']}{hold_note}"
+        )
+        if not plan["feasible"]:
             decisions.append(
-                f"{'☀️ ' if sub_phase == 'solar_supported_peak' else '🔋'} Peak plan: {plan_txt} | "
-                f"battery {battery_pct:.0f}% → {plan['end_soc']:.0f}% at 8pm (target {learned['end_target_pct']}%, "
-                f"low {plan['min_soc']:.0f}%) | load ×{scales['load']:.2f}, solar ×{scales['solar']:.2f} vs typical "
-                f"({scales['src']}) | now {state.get('load_kw', 0):.1f}kW load/{solar_kw:.1f}kW solar, "
-                f"out {outside_f:.0f}°F/high {forecast_f:.0f}°F{indoor_note} → {margin_tier['label']}{hold_note}"
+                f"⚠️  Battery can't reach {target}% at {p_end} even {CRIT_SETBACK}°F {word}. "
+                f"Option A: no grid; protecting the floor."
             )
-            if not plan["feasible"]:
-                decisions.append(
-                    f"⚠️  Battery can't reach {learned['end_target_pct']}% at 8pm even at +{CRIT_SETBACK}°F. "
-                    f"Option A: no grid; protecting the floor."
-                )
-            decisions.append(f"🌡️  +{thermo_delta}°F → family {zone_baselines['family']+thermo_delta}°F, guest {zone_baselines['guest']+thermo_delta}°F | Every {poll_mins}min")
-
-        else:  # Winter morning or evening peak (no comfort ceiling — left as-is)
-            hrs_left    = (9 if sub_phase == "morning_peak" else 21) - now.hour
-            kwh_needed  = total_load(0) * hrs_left
-            kwh_margin  = batt_usable - kwh_needed
-            margin_tier = calc_margin_tier(kwh_margin, battery_pct)
-            thermo_delta = margin_tier["setback"]
-            decisions.append(f"⚡ Winter {sub_phase} | {hrs_left}h left | Margin {kwh_margin:.1f}kWh → {margin_tier['label']}{hold_note}")
-            decisions.append(f"🌡️  family {zone_baselines['family']+thermo_delta}°F, guest {zone_baselines['guest']+thermo_delta}°F (+{margin_tier['setback']}°)")
+        decisions.append(f"🌡️  {thermo_delta}°F {word} → family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F | Every {poll_mins}min")
 
     # ── PRE-PEAK ─────────────────────────────────────────────────────────────
     elif pre_peak:
-        if not batt_good:
+        if hvac_mode == "HEAT":
+            # Pre-heat (Steve 2026-12-06): bank warmth before the peak so the
+            # heat pump can coast into it. The 3–5am window sits in night
+            # hours, so pre-heat from the daytime setpoint, not the 68°F
+            # night one — the house should be at 70°F+ when the 5am peak starts.
+            for z in ("family", "guest"):
+                if hold_state.get(z, {}).get("type", "agent") == "agent":
+                    zone_baselines[z] = HEAT_DAY_COMFORT
+            thermo_delta = -MAX_PREHEAT
+            lever        = "both" if not batt_good else "temp"
+            grid_allowed = not batt_good
+            charge_note  = (f"🔋 TBC top-off toward {target_pp}% | {battery_pct:.0f}% now | "
+                            f"{(target_pp - battery_pct) / 100 * BATTERY_KWH:.1f}kWh needed | "
+                            if not batt_good else f"✅ Battery ready ({battery_pct:.0f}%) | ")
+            decisions.append(f"{charge_note}pre-heat {MAX_PREHEAT}°F above {HEAT_DAY_COMFORT}°F{hold_note}")
+            decisions.append(f"🌡️  family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F")
+        elif not batt_good:
             lever        = "both"
             grid_allowed = True
             pre_cool_deg = min(MAX_PRECOOL, 4 if solar_kw > 2 else 3)
             thermo_delta = -pre_cool_deg
             kwh_deficit  = (target_pp - battery_pct) / 100 * BATTERY_KWH
             decisions.append(f"🔋 Lever 1 (TBC): Charging toward {target_pp}% | {battery_pct:.0f}% now | {kwh_deficit:.1f}kWh needed{hold_note}")
-            decisions.append(f"🌡️  Lever 2 (pre-cool): family {zone_baselines['family']+thermo_delta}°F, guest {zone_baselines['guest']+thermo_delta}°F ({pre_cool_deg}°F below baseline)")
+            decisions.append(f"🌡️  Lever 2 (pre-cool): family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F ({pre_cool_deg}°F below baseline)")
         else:
             lever        = "temp"
             thermo_delta = -min(2, MAX_PRECOOL)
             decisions.append(f"✅ Battery ready ({battery_pct:.0f}%) — gentle pre-cool{hold_note}")
-            decisions.append(f"🌡️  family {zone_baselines['family']+thermo_delta}°F, guest {zone_baselines['guest']+thermo_delta}°F")
+            decisions.append(f"🌡️  family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F")
 
     # ── DAILY TOP-OFF ────────────────────────────────────────────────────────
     elif top_off_win:
@@ -917,8 +1042,14 @@ def run_agent(state: dict, config: dict, history: list[dict],
     thermostat_targets = {}
     for zone_id in ("family", "guest"):
         base = zone_baselines[zone_id]
-        raw  = base + thermo_delta
-        thermostat_targets[zone_id] = max(NIGHT_COMFORT - 1, min(DAY_COMFORT + CRIT_SETBACK, round(raw)))
+        raw  = base + direction * thermo_delta
+        if hvac_mode == "HEAT":
+            # Heat: never below night comfort − critical setback (62°F), never
+            # above the daytime pre-heat (72°F) unless a manual hold is higher.
+            lo, hi = HEAT_NIGHT_COMFORT - CRIT_SETBACK, max(HEAT_DAY_COMFORT + MAX_PREHEAT, round(base))
+        else:
+            lo, hi = NIGHT_COMFORT - 1, DAY_COMFORT + CRIT_SETBACK
+        thermostat_targets[zone_id] = max(lo, min(hi, round(raw)))
 
     return {
         "thermostat_targets":  thermostat_targets,
@@ -940,6 +1071,9 @@ def run_agent(state: dict, config: dict, history: list[dict],
         "is_top_off":          top_off_win,
         "early_topoff":        early_topoff,
         "peak_plan":           peak_plan,
+        "peak_key":            current_peak(now),
+        "hvac_mode":           hvac_mode,
+        "winter_topoff":       winter_topoff,
         "is_night":            night,
         "solar_kw":            solar_kw,
         "timestamp":           now.isoformat(),
@@ -1148,7 +1282,13 @@ def set_nest_temp(config: dict, device_id: str, target_f: float, zone_label: str
             "Content-Type":  "application/json",
         }
         season    = get_season(datetime.now(TZ).month)
-        # Clamp by season (matches the command we're about to send)
+        # Steve 2026-12-06: follow the thermostat's actual mode when it is
+        # HEAT or COOL; fall back to the season otherwise.
+        if hvac_mode == "COOL":
+            season = "SUMMER"
+        elif hvac_mode == "HEAT":
+            season = "WINTER"
+        # Clamp by mode/season (matches the command we're about to send)
         if season in ("SUMMER", "SUMMER_PEAK"):
             clamped_f = max(SETPOINT_COOL_MIN, min(SETPOINT_COOL_MAX, target_f))
         elif season == "WINTER":
@@ -1377,7 +1517,9 @@ def update_daily_record(state: dict, pwall: dict, dt: datetime) -> dict:
     state["was_in_peak"] = in_pk
     return state
 
-def compute_comfort_score(date_str: str) -> dict | None:
+def compute_comfort_score(date_str: str, baseline: float | None = None,
+                          heat: bool | None = None,
+                          hours: tuple[int, int] | None = None) -> dict | None:
     """Passive comfort score (0-100) for one day's peak window, from comfort_log.
 
     PURE MEASUREMENT — drives no decisions. Added 2026-06-01 (Sprint 2 Item 4
@@ -1389,6 +1531,12 @@ def compute_comfort_score(date_str: str) -> dict | None:
     Reads the peak rows for date_str directly from comfort_log.csv. Returns None
     if there aren't enough peak samples to score (e.g. a weekend with no peak).
     """
+    if heat is None:
+        # Steve 2026-12-06: winter is heating season — score against 70°F, and
+        # too COLD is the heavily penalised side. `hours` limits to one peak.
+        heat = get_season(int(date_str[5:7])) == "WINTER"
+    if baseline is None:
+        baseline = HEAT_DAY_COMFORT if heat else DAY_COMFORT
     if not COMFORT_LOG.exists():
         return None
     fam_t, fam_s, gst_t, gst_s = [], [], [], []
@@ -1399,6 +1547,13 @@ def compute_comfort_score(date_str: str) -> dict | None:
                     continue
                 if row.get("is_peak") != "True":
                     continue
+                if hours is not None:
+                    try:
+                        hr = int(row["timestamp"][11:13])
+                    except (ValueError, KeyError):
+                        continue
+                    if not (hours[0] <= hr < hours[1]):
+                        continue
                 try:
                     fam_t.append(float(row["family_temp_f"]))
                     fam_s.append(float(row["family_set_f"]))
@@ -1414,21 +1569,26 @@ def compute_comfort_score(date_str: str) -> dict | None:
     if n < 2:
         return None
 
-    baseline = DAY_COMFORT  # 76°F — the peak comfort target
+    # "Above" = the uncomfortable side: too warm when cooling, too cold when
+    # heating. Field names (cs_avg_above, …) kept for the dashboard.
+    if heat:
+        temps_dir = lambda t: baseline - t
+    else:
+        temps_dir = lambda t: t - baseline
     temps    = fam_t + gst_t
-    above    = [t - baseline for t in temps if t > baseline]
-    below    = [baseline - t for t in temps if t < baseline]
+    above    = [temps_dir(t) for t in temps if temps_dir(t) > 0]
+    below    = [-temps_dir(t) for t in temps if temps_dir(t) < 0]
 
     avg_above = sum(above) / len(above) if above else 0.0
     avg_below = sum(below) / len(below) if below else 0.0
-    max_above = max((t - baseline for t in temps), default=0.0)
+    max_above = max((temps_dir(t) for t in temps), default=0.0)
     max_above = max(0.0, max_above)
     # Fraction of peak samples more than 2°F above baseline. Was previously a
     # raw count × hardcoded 30-min cadence (poll_min), deducted unbounded at
     # 5 pts/hr — which zeroed the whole score on hot days the agent *intends*
     # to let drift toward the Option B ceiling. Now a bounded 15-pt component
     # (its intended weight): cadence-independent and not double-weighted by zone.
-    frac_above2 = sum(1 for t in temps if t > baseline + 2) / len(temps)
+    frac_above2 = sum(1 for t in temps if temps_dir(t) > 2) / len(temps)
     mean = sum(temps) / len(temps)
     std  = (sum((t - mean) ** 2 for t in temps) / len(temps)) ** 0.5
     fam_avg = sum(fam_t) / len(fam_t)
@@ -1597,6 +1757,8 @@ def _run_cycle(config: dict) -> None:
         z: d.get("current_temp_f") for z, d in nest_devs.items()
         if d.get("current_temp_f")
     }
+    # HEAT or COOL from the thermostats themselves (Steve 2026-12-06).
+    state["hvac_mode"] = house_hvac_mode(nest_devs, now)
 
     # ── Update learning day record ────────────────────────────────────────────
     state   = update_daily_record(state, pwall, now)
@@ -1606,31 +1768,44 @@ def _run_cycle(config: dict) -> None:
     learned  = load_learned_params()
     decision = run_agent(state, config, history, learned)
 
-    # First plan of each peak day = the forecast the daily review grades.
-    if decision.get("peak_plan") and state.get("peak_forecast", {}).get("date") != now.date().isoformat():
-        state["peak_forecast"] = {"date": now.date().isoformat(), "at": now.strftime("%H:%M"),
-                                  **decision["peak_plan"]}
+    # First plan of each peak = the forecast its review grades.
+    forecasts = {k: v for k, v in (state.get("peak_forecasts") or {}).items()
+                 if k[:10] >= (now.date() - timedelta(days=2)).isoformat()}
+    if decision.get("peak_plan"):
+        fkey = f"{now.date().isoformat()}:{decision['peak_plan']['peak']}"
+        if fkey not in forecasts:
+            forecasts[fkey] = {"at": now.strftime("%H:%M"), **decision["peak_plan"]}
+    state["peak_forecasts"] = forecasts
 
-    # Daily review once peak is over (summer weekdays): right / wrong / adjust.
-    if (now.hour >= 20 and get_season(now.month) != "WINTER" and not is_weekend_or_holiday(now)
-            and state.get("last_review_date") != now.date().isoformat()):
-        try:
-            review = review_peak_day(state, learned, now.date(), now)
-            state["last_review_date"] = now.date().isoformat()
-            if review:
-                save_learned_params(learned)
-                log.info(f"📋 Daily review {review['date']}: battery {review['start_batt']}% → "
-                         f"{review['end_batt']}% (low {review['min_batt']}%, target {review['target']}%), "
-                         f"avg +{review['avg_setback']}°F, max +{review['max_setback']}°F, "
-                         f"comfort {review['comfort_score']}")
-                for item in review["right"]:
-                    log.info(f"   ✅ {item}")
-                for item in review["wrong"]:
-                    log.info(f"   ❌ {item}")
-                for item in review["changes"]:
-                    log.info(f"   🔧 {item}")
-        except Exception as e:
-            log.error(f"Daily review failed: {e}", exc_info=True)
+    # Review each peak once it's over (weekdays): right / wrong / adjust.
+    # Summer 2–8pm → reviewed from 8pm; winter 5–9am → from 9am; 5–9pm → 9pm.
+    done = state.get("reviews_done") or {}
+    if not is_weekend_or_holiday(now):
+        keys = ("summer",) if get_season(now.month) != "WINTER" else ("winter_am", "winter_pm")
+        for key in keys:
+            rkey = f"{now.date().isoformat()}:{key}"
+            if now.hour < PEAKS[key]["end"] or rkey in done:
+                continue
+            done[rkey] = True
+            try:
+                review = review_peak_day(state, learned, now.date(), now, key, state["hvac_mode"])
+                if review:
+                    save_learned_params(learned)
+                    log.info(f"📋 Review {review['date']} {PEAKS[key]['label']} ({review['mode'].lower()}): "
+                             f"battery {review['start_batt']}% → {review['end_batt']}% "
+                             f"(low {review['min_batt']}%, target {review['target']}%), "
+                             f"avg setback {review['avg_setback']}°F, max {review['max_setback']}°F, "
+                             f"comfort {review['comfort_score']}")
+                    for item in review["right"]:
+                        log.info(f"   ✅ {item}")
+                    for item in review["wrong"]:
+                        log.info(f"   ❌ {item}")
+                    for item in review["changes"]:
+                        log.info(f"   🔧 {item}")
+            except Exception as e:
+                log.error(f"Peak review failed ({key}): {e}", exc_info=True)
+    state["reviews_done"] = {k: v for k, v in done.items()
+                             if k[:10] >= (now.date() - timedelta(days=2)).isoformat()}
 
     for msg in decision["decisions"]:
         log.info(f"  {msg}")
@@ -1659,7 +1834,7 @@ def _run_cycle(config: dict) -> None:
                 # compressor startups (demand charge spike prevention)
                 if zone_id == "guest":
                     time.sleep(180)
-                set_nest_temp(config, device_id, target_f, zone_id)
+                set_nest_temp(config, device_id, target_f, zone_id, nest_devs[zone_id].get("hvac_mode", ""))
             else:
                 log.info(f"Nest [{zone_id}] already at {current}°F — no command needed")
         else:
