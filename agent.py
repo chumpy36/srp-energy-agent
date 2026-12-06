@@ -1541,7 +1541,7 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
         baseline = HEAT_DAY_COMFORT if heat else DAY_COMFORT
     if not COMFORT_LOG.exists():
         return None
-    fam_t, fam_s, gst_t, gst_s = [], [], [], []
+    fam_t, fam_s, gst_t, gst_s, window = [], [], [], [], []
     try:
         with COMFORT_LOG.open() as f:
             for row in csv.DictReader(f):
@@ -1557,12 +1557,15 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
                     if not (hours[0] <= hr < hours[1]):
                         continue
                 try:
-                    fam_t.append(float(row["family_temp_f"]))
-                    fam_s.append(float(row["family_set_f"]))
-                    gst_t.append(float(row["guest_temp_f"]))
-                    gst_s.append(float(row["guest_temp_f"]) if not row.get("guest_set_f") else float(row["guest_set_f"]))
+                    ft = float(row["family_temp_f"])
+                    fs_ = float(row["family_set_f"])
+                    gt = float(row["guest_temp_f"])
+                    gs = gt if not row.get("guest_set_f") else float(row["guest_set_f"])
                 except (ValueError, KeyError):
                     continue
+                fam_t.append(ft); fam_s.append(fs_); gst_t.append(gt); gst_s.append(gs)
+                # Which peak window (winter has a morning and an evening one).
+                window.append(row.get("timestamp", "")[11:13] < "12")
     except Exception as e:
         log.warning(f"comfort score read failed: {e}")
         return None
@@ -1596,8 +1599,30 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
     # to let drift toward the Option B ceiling. Now a bounded 15-pt component
     # (its intended weight): cadence-independent and not double-weighted by zone.
     frac_above2 = sum(1 for t in temps if temps_dir(t) > 2) / len(temps)
-    mean = sum(temps) / len(temps)
-    std  = (sum((t - mean) ** 2 for t in temps) / len(temps)) ** 0.5
+    # Steve 2026-12-06: swings only count once a zone has reached the comfort
+    # temperature (76°F cooling / 70°F heating) — the drift up from
+    # pre-cooling (or down from pre-heating) is the designed float. Measured
+    # per zone (zone differences are already scored by zone equity) and
+    # averaged by reading count; a zone that never reaches the comfort
+    # temperature during peak adds no swing penalty. 0.5°F tolerance for the
+    # thermostat's reporting resolution.
+    def _from_comfort(series: list[float]) -> list[float]:
+        for i, t in enumerate(series):
+            if temps_dir(t) >= -0.5:
+                return series[i:]
+        return []
+    swing_sq, swing_n = 0.0, 0
+    # Each peak window starts its own float (winter: 5–9am and 5–9pm).
+    blocks = []
+    for zone in (fam_t, gst_t):
+        for w in sorted(set(window)):
+            blocks.append(_from_comfort([t for t, x in zip(zone, window) if x == w]))
+    for series in blocks:
+        if len(series) >= 2:
+            m = sum(series) / len(series)
+            swing_sq += sum((t - m) ** 2 for t in series)
+            swing_n  += len(series)
+    std  = (swing_sq / swing_n) ** 0.5 if swing_n else 0.0
     fam_avg = sum(fam_t) / len(fam_t)
     gst_avg = sum(gst_t) / len(gst_t)
     zone_diff = abs(fam_avg - gst_avg)
@@ -1608,7 +1633,7 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
         - avg_below * 5           # each 1°F of overshoot beyond designed pre-conditioning
         - max_above * 5           # worst hot moment
         - frac_above2 * 15        # time above baseline+2°F (capped at 15-pt weight)
-        - std * 3                 # volatility
+        - std * 3                 # swings, counted from when comfort temp is reached
         - zone_diff * 5           # zone equity
     )
     return {
