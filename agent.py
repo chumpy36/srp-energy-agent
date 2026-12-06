@@ -1524,9 +1524,11 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
 
     PURE MEASUREMENT — drives no decisions. Added 2026-06-01 (Sprint 2 Item 4
     Step 2) so every change to the agent can be judged against an objective
-    comfort metric before any learning model is built. Penalizes both too-hot
-    (heavier) and too-cold (over-aggressive pre-cool) drift from the comfort
-    baseline, plus worst-moment, time-in-discomfort, volatility, and zone equity.
+    comfort metric before any learning model is built. Penalizes drift to the
+    uncomfortable side (too warm cooling / too cold heating, averaged over the
+    whole peak), overshoot beyond the designed pre-conditioning, worst moment,
+    time well off, volatility, and zone equity (both zones weigh equally).
+    Since 2026-12-06 the planner and daily review optimize against it.
 
     Reads the peak rows for date_str directly from comfort_log.csv. Returns None
     if there aren't enough peak samples to score (e.g. a weekend with no peak).
@@ -1575,12 +1577,17 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
         temps_dir = lambda t: baseline - t
     else:
         temps_dir = lambda t: t - baseline
-    temps    = fam_t + gst_t
-    above    = [temps_dir(t) for t in temps if temps_dir(t) > 0]
-    below    = [-temps_dir(t) for t in temps if temps_dir(t) < 0]
+    temps    = fam_t + gst_t   # both zones count equally (Steve 2026-12-06)
 
-    avg_above = sum(above) / len(above) if above else 0.0
-    avg_below = sum(below) / len(below) if below else 0.0
+    # Steve 2026-12-06: averages are over the WHOLE peak, so discomfort is
+    # weighted by how long it lasted (1°F warm for 5 min ≠ 1°F warm all peak).
+    avg_above = sum(max(0.0, temps_dir(t)) for t in temps) / len(temps)
+    # Steve 2026-12-06: pre-cooling / pre-heating that carries into the peak
+    # is the designed float, not a fault. Only the part BEYOND the designed
+    # pre-conditioning (MAX_PRECOOL below 76°F cooling, MAX_PREHEAT above 70°F
+    # heating) counts as overshoot.
+    precond = MAX_PREHEAT if heat else MAX_PRECOOL
+    avg_below = sum(max(0.0, -temps_dir(t) - precond) for t in temps) / len(temps)
     max_above = max((temps_dir(t) for t in temps), default=0.0)
     max_above = max(0.0, max_above)
     # Fraction of peak samples more than 2°F above baseline. Was previously a
@@ -1597,8 +1604,8 @@ def compute_comfort_score(date_str: str, baseline: float | None = None,
 
     score = (
         100
-        - avg_above * 10          # each 1°F too hot costs 10 pts
-        - avg_below * 5           # each 1°F too cold costs 5 pts
+        - avg_above * 10          # each 1°F on the uncomfortable side, averaged over the peak
+        - avg_below * 5           # each 1°F of overshoot beyond designed pre-conditioning
         - max_above * 5           # worst hot moment
         - frac_above2 * 15        # time above baseline+2°F (capped at 15-pt weight)
         - std * 3                 # volatility
