@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from agent import CONFIG_FILE, TZ, load_history, load_state, run_cycle, save_state
+from agent import CONFIG_FILE, TZ, load_history, load_learned_params, load_state, run_cycle, save_state
 from tesla_fleet import TeslaFleet
 from google_auth_oauthlib.flow import Flow as GoogleFlow
 
@@ -137,6 +137,13 @@ def dashboard(request: Request) -> HTMLResponse:
 @app.get("/api/state")
 def api_state() -> dict:
     return load_state()
+
+
+@app.get("/api/learning")
+def api_learning() -> dict:
+    """What the agent has learned: 8pm target, typical peak day, daily reviews,
+    and every self-adjustment with its reason (Steve 2026-12-06)."""
+    return load_learned_params()
 
 
 @app.get("/api/log")
