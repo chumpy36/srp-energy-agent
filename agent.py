@@ -80,7 +80,10 @@ OVERRIDE_MIN_F = 0.95
 # A "setback" in heat mode LOWERS the setpoint; pre-conditioning RAISES it.
 HEAT_DAY_COMFORT   = 70   # 5am–9pm
 HEAT_NIGHT_COMFORT = 68   # 9pm–5am
-MAX_PREHEAT        = 2    # °F above baseline before a winter peak (→ 72°F)
+MAX_PREHEAT        = 0    # °F above baseline before a winter peak. Steve 2026-12-07:
+                          # pre-heat target 70°F for now (72°F too warm to start);
+                          # the morning "pre-heat" is the 68→70°F step at 4:30am.
+                          # Also the comfort score's overshoot limit in HEAT.
 MORNING_PREHEAT_HRS = 0.5 # Steve 2026-12-07: morning pre-heat only 4:30–5am
 
 # SRP Customer Generation Plan peak windows (weekdays only; weekends always off-peak)
@@ -996,7 +999,7 @@ def run_agent(state: dict, config: dict, history: list[dict],
             charge_note  = (f"🔋 TBC top-off toward {target_pp}% | {battery_pct:.0f}% now | "
                             f"{(target_pp - battery_pct) / 100 * BATTERY_KWH:.1f}kWh needed | "
                             if not batt_good else f"✅ Battery ready ({battery_pct:.0f}%) | ")
-            decisions.append(f"{charge_note}" + (f"pre-heat {MAX_PREHEAT}°F above {HEAT_DAY_COMFORT}°F" if preheat_now
+            decisions.append(f"{charge_note}" + (f"pre-heat to {HEAT_DAY_COMFORT + MAX_PREHEAT}°F" if preheat_now
                              else f"holding night setpoint; pre-heat starts {clock(5 - MORNING_PREHEAT_HRS)}") + hold_note)
             decisions.append(f"🌡️  family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F")
         elif not batt_good:
