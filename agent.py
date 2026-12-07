@@ -66,7 +66,14 @@ DAY_COMFORT   = 76     # 5am–9pm
 NIGHT_COMFORT = 73     # 9pm–5am
 MAX_SETBACK   = 4      # °F above baseline, normal peak
 CRIT_SETBACK  = 6      # °F above baseline, critical
-MAX_PRECOOL   = 5      # °F below baseline, pre-peak
+MAX_PRECOOL   = 3      # °F below baseline, pre-peak. Steve 2026-12-06: 73–74°F
+                       # (3°F while the battery is still charging, 2°F once
+                       # full). Also the comfort score's overshoot limit.
+
+# Manual-change detection (Steve 2026-12-06): one 1°F press on the Nest.
+# 0.95 rather than 1.0 so a 1°F press still registers after °C→°F rounding,
+# while the Nest's own 0.5°C (0.9°F) setpoint rounding does not.
+OVERRIDE_MIN_F = 0.95
 
 # Comfort setpoints — heating (thermostats in HEAT; Steve 2026-12-06).
 # Heat pump, so heating draws on the battery exactly like cooling does.
@@ -565,7 +572,8 @@ def comfort_cost(sim: dict, hours: float) -> float:
     worst moment, up to 15 for time spent more than 2°F off."""
     return sim["degree_hrs"] / hours * 10 + sim["max_d"] * 5 + sim["hot_hrs"] / hours * 15
 
-def plan_peak(now: datetime, key: str, soc: float, scales: dict, params: dict) -> dict:
+def plan_peak(now: datetime, key: str, soc: float, scales: dict, params: dict,
+              max_setback: int = CRIT_SETBACK) -> dict:
     """Most comfortable plan that still ends the peak at its battery target.
 
     Candidates: hold the comfort setpoint until time T, then a setback of d
@@ -585,7 +593,7 @@ def plan_peak(now: datetime, key: str, soc: float, scales: dict, params: dict) -
     while t < end - 1e-9:
         times.append(t)
         t += PLAN_STEP_HRS
-    candidates = [(end, 0)] + [(T, d) for T in times for d in range(1, CRIT_SETBACK + 1)]
+    candidates = [(end, 0)] + [(T, d) for T in times for d in range(1, max_setback + 1)]
     for T, d in candidates:
         sim = simulate_peak(start, end, soc, lambda h, T=T, d=d: d if h >= T - 1e-9 else 0, scales, prof)
         if sim["end_soc"] < target or sim["min_soc"] < BATTERY_FLOOR + 2:
@@ -594,8 +602,8 @@ def plan_peak(now: datetime, key: str, soc: float, scales: dict, params: dict) -
         if best is None or cost < best["cost"] - 1e-9:
             best = {"T": T, "d": d, "cost": cost, **sim}
     if best is None:
-        sim = simulate_peak(start, end, soc, lambda h: CRIT_SETBACK, scales, prof)
-        return {"now_delta": CRIT_SETBACK, "feasible": False, "T": start, "d": CRIT_SETBACK,
+        sim = simulate_peak(start, end, soc, lambda h: max_setback, scales, prof)
+        return {"now_delta": max_setback, "feasible": False, "T": start, "d": max_setback,
                 "cost": comfort_cost(sim, hours), **sim}
     best["now_delta"] = best["d"] if best["T"] <= start + 1e-9 else 0
     best["feasible"]  = True
@@ -893,7 +901,11 @@ def run_agent(state: dict, config: dict, history: list[dict],
         p_end  = clock(PEAKS[pkey]["end"])
         rows   = peak_samples_for(state.get("power_samples", []), now.date(), now, pkey)
         scales = peak_scales(rows, now, pkey, peak_prior_load(pkey, season, forecast_f), learned)
-        plan   = plan_peak(now, pkey, battery_pct, scales, learned)
+        # Largest setback the Nest will actually accept from the comfort
+        # setpoint: cooling 76→80°F = 4°F; heating 70→64°F = 6°F.
+        max_sb = (min(CRIT_SETBACK, HEAT_DAY_COMFORT - SETPOINT_HEAT_MIN) if hvac_mode == "HEAT"
+                  else min(CRIT_SETBACK, SETPOINT_COOL_MAX - DAY_COMFORT))
+        plan   = plan_peak(now, pkey, battery_pct, scales, learned, max_sb)
         target = learned["end_target_pct"][pkey]
 
         last = state.get("last_decision") or {}
@@ -905,7 +917,7 @@ def run_agent(state: dict, config: dict, history: list[dict],
                       and str(last.get("timestamp", ""))[:10] == today_str
                       else 0)
         if batt_low:
-            thermo_delta = CRIT_SETBACK
+            thermo_delta = max_sb
         else:
             thermo_delta = rate_limit_setback(plan["now_delta"], prev_delta)
         margin_tier = budget_tier(thermo_delta)
@@ -936,7 +948,7 @@ def run_agent(state: dict, config: dict, history: list[dict],
         )
         if not plan["feasible"]:
             decisions.append(
-                f"⚠️  Battery can't reach {target}% at {p_end} even {CRIT_SETBACK}°F {word}. "
+                f"⚠️  Battery can't reach {target}% at {p_end} even {max_sb}°F {word}. "
                 f"Option A: no grid; protecting the floor."
             )
         decisions.append(f"🌡️  {thermo_delta}°F {word} → family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F | Every {poll_mins}min")
@@ -962,14 +974,14 @@ def run_agent(state: dict, config: dict, history: list[dict],
         elif not batt_good:
             lever        = "both"
             grid_allowed = True
-            pre_cool_deg = min(MAX_PRECOOL, 4 if solar_kw > 2 else 3)
+            pre_cool_deg = MAX_PRECOOL                      # 73°F (Steve 2026-12-06)
             thermo_delta = -pre_cool_deg
             kwh_deficit  = (target_pp - battery_pct) / 100 * BATTERY_KWH
             decisions.append(f"🔋 Lever 1 (TBC): Charging toward {target_pp}% | {battery_pct:.0f}% now | {kwh_deficit:.1f}kWh needed{hold_note}")
             decisions.append(f"🌡️  Lever 2 (pre-cool): family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F ({pre_cool_deg}°F below baseline)")
         else:
             lever        = "temp"
-            thermo_delta = -min(2, MAX_PRECOOL)
+            thermo_delta = -min(2, MAX_PRECOOL)             # 74°F
             decisions.append(f"✅ Battery ready ({battery_pct:.0f}%) — gentle pre-cool{hold_note}")
             decisions.append(f"🌡️  family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F")
 
@@ -1047,8 +1059,13 @@ def run_agent(state: dict, config: dict, history: list[dict],
             # Heat: never below night comfort − critical setback (62°F), never
             # above the daytime pre-heat (72°F) unless a manual hold is higher.
             lo, hi = HEAT_NIGHT_COMFORT - CRIT_SETBACK, max(HEAT_DAY_COMFORT + MAX_PREHEAT, round(base))
+            lo, hi = max(lo, SETPOINT_HEAT_MIN), min(hi, SETPOINT_HEAT_MAX)
         else:
             lo, hi = NIGHT_COMFORT - 1, DAY_COMFORT + CRIT_SETBACK
+            lo, hi = max(lo, SETPOINT_COOL_MIN), min(hi, SETPOINT_COOL_MAX)
+        # Steve 2026-12-06: clamp to the Nest limits HERE, so the stored target
+        # is what the Nest actually gets. Storing 82°F while the Nest held 80°F
+        # was read as a manual change and re-sent every cycle.
         thermostat_targets[zone_id] = max(lo, min(hi, round(raw)))
 
     return {
@@ -1328,11 +1345,17 @@ def detect_manual_override(nest_state: dict, last_agent_targets: dict) -> dict[s
     """
     overrides = {}
     for zone_id, state in nest_state.items():
+        # Steve 2026-12-06: ECO reports no setpoint (reads as 32°F) — not a
+        # manual change, and the agent stays out of ECO anyway.
+        if state.get("eco_active"):
+            continue
         last_target = last_agent_targets.get(zone_id)
         if last_target is not None:
             current_set = state.get("set_temp_f", last_target)
-            # Consider it overridden if the setpoint differs by more than 0.5°F
-            if abs(current_set - last_target) > 0.5:
+            # Steve 2026-12-06: a manual change is ≥ 1°F (one press on the
+            # Nest). Was > 0.5°F, which caught the Nest's own 0.5°C (0.9°F)
+            # setpoint rounding as a "manual hold".
+            if abs(current_set - last_target) >= OVERRIDE_MIN_F:
                 overrides[zone_id] = True
                 log.info(f"Manual override detected [{zone_id}]: set {current_set}°F vs agent {last_target}°F")
     return overrides
@@ -1759,6 +1782,22 @@ def _run_cycle(config: dict) -> None:
             }
             log.info(f"Auto-hold applied [{zone_id}]: {held_temp}°F")
 
+    # Steve 2026-12-06: every peak starts from the comfort setpoint — all holds
+    # are released at the first cycle of each peak (summer 2pm, winter 5am and
+    # 5pm), so a hold picked up during pre-cool/pre-heat can't anchor the
+    # peak at 72–73°F (what happened 6/25 and 6/26). Changes made during the
+    # peak itself are still detected and held.
+    last_dec  = state.get("last_decision") or {}
+    peak_now  = current_peak(now)
+    if peak_now and not (last_dec.get("is_peak") and last_dec.get("peak_key") == peak_now
+                         and str(last_dec.get("timestamp", ""))[:10] == now.date().isoformat()):
+        if any(h.get("type", "agent") != "agent" for h in hold_state.values()):
+            log.info(f"Peak start ({PEAKS[peak_now]['label']}) — releasing all holds")
+        hold_state = {
+            z: {"type": "agent", "held_temp": comfort_temp(now)}
+            for z in ("family", "guest")
+        }
+
     state["hold_state"] = hold_state
     state["prev_hour"]  = now.hour
 
@@ -1853,6 +1892,9 @@ def _run_cycle(config: dict) -> None:
     )
 
     # ── Act: push thermostat commands ─────────────────────────────────────────
+    # What each Nest was actually left at this cycle (ECO zones keep their
+    # previous value; they are skipped by override detection).
+    delivered = dict(state.get("last_agent_targets", {}))
     for zone_id, target_f in decision["thermostat_targets"].items():
         if zone_id in nest_devs:
             if nest_devs[zone_id].get("eco_active"):
@@ -1866,14 +1908,22 @@ def _run_cycle(config: dict) -> None:
                 # compressor startups (demand charge spike prevention)
                 if zone_id == "guest":
                     time.sleep(180)
-                set_nest_temp(config, device_id, target_f, zone_id, nest_devs[zone_id].get("hvac_mode", ""))
+                if set_nest_temp(config, device_id, target_f, zone_id, nest_devs[zone_id].get("hvac_mode", "")):
+                    delivered[zone_id] = target_f
+                else:
+                    # Steve 2026-12-06: a failed write is not recorded as
+                    # delivered — remember what the Nest actually has, so the
+                    # next cycle neither flags a false override nor assumes
+                    # the change landed.
+                    delivered[zone_id] = current
             else:
+                delivered[zone_id] = target_f
                 log.info(f"Nest [{zone_id}] already at {current}°F — no command needed")
         else:
             log.warning(f"Nest zone [{zone_id}] not found in device list")
 
     # ── Persist state ─────────────────────────────────────────────────────────
-    state["last_agent_targets"] = decision["thermostat_targets"]
+    state["last_agent_targets"] = delivered
     state["last_decision"]      = decision
     state["poll_interval_mins"] = decision["poll_interval_mins"]
     if decision.get("early_topoff") and now.hour < 12:
