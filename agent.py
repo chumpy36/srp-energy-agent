@@ -66,9 +66,9 @@ DAY_COMFORT   = 76     # 5am–9pm
 NIGHT_COMFORT = 73     # 9pm–5am
 MAX_SETBACK   = 4      # °F above baseline, normal peak
 CRIT_SETBACK  = 6      # °F above baseline, critical
-MAX_PRECOOL   = 3      # °F below baseline, pre-peak. Steve 2026-12-06: 73–74°F
-                       # (3°F while the battery is still charging, 2°F once
-                       # full). Also the comfort score's overshoot limit.
+MAX_PRECOOL   = 3      # °F below baseline, pre-peak → 73°F (Steve 2026-12-07:
+                       # same whether or not the battery is full). Also the
+                       # comfort score's overshoot limit.
 
 # Manual-change detection (Steve 2026-12-06): one 1°F press on the Nest.
 # 0.95 rather than 1.0 so a 1°F press still registers after °C→°F rounding,
@@ -980,9 +980,12 @@ def run_agent(state: dict, config: dict, history: list[dict],
             decisions.append(f"🔋 Lever 1 (TBC): Charging toward {target_pp}% | {battery_pct:.0f}% now | {kwh_deficit:.1f}kWh needed{hold_note}")
             decisions.append(f"🌡️  Lever 2 (pre-cool): family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F ({pre_cool_deg}°F below baseline)")
         else:
+            # Steve 2026-12-07: same 73°F pre-cool whether or not the battery
+            # is full. Pre-cool runs on grid/solar before 2pm, never on the
+            # battery, so its state doesn't change what the house should bank.
             lever        = "temp"
-            thermo_delta = -min(2, MAX_PRECOOL)             # 74°F
-            decisions.append(f"✅ Battery ready ({battery_pct:.0f}%) — gentle pre-cool{hold_note}")
+            thermo_delta = -MAX_PRECOOL                     # 73°F
+            decisions.append(f"✅ Battery ready ({battery_pct:.0f}%) — pre-cool to {zone_baselines['family']-MAX_PRECOOL}°F{hold_note}")
             decisions.append(f"🌡️  family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F")
 
     # ── DAILY TOP-OFF ────────────────────────────────────────────────────────
