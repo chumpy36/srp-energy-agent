@@ -50,6 +50,8 @@ _cycle_lock   = threading.Lock()
 #   20:00 — summer peak end → snap back to 76°F comfort
 #   21:00 — day→night comfort (73°F), clear holds; winter evening peak end
 _TRANSITION_HOURS = (0, 5, 9, 12, 20, 21)
+# Steve 2026-12-07: winter 3am TBC top-off start and 4:30am pre-heat start.
+_TRANSITION_TIMES = ((3, 0), (4, 30))
 
 
 def _run_cycle_guarded(trigger: str) -> None:
@@ -81,9 +83,9 @@ def _agent_job() -> None:
         log.error(f"Poll-interval adapt error: {e}", exc_info=True)
 
 
-def _transition_job(hour: int) -> None:
-    log.info(f"⏱  Exact-time transition trigger fired at {hour:02d}:00")
-    _run_cycle_guarded(f"transition-{hour:02d}00")
+def _transition_job(hour: int, minute: int = 0) -> None:
+    log.info(f"⏱  Exact-time transition trigger fired at {hour:02d}:{minute:02d}")
+    _run_cycle_guarded(f"transition-{hour:02d}{minute:02d}")
 
 
 @app.on_event("startup")
@@ -103,10 +105,16 @@ def startup() -> None:
             _transition_job, "cron", hour=h, minute=0, second=0,
             args=[h], id=f"transition-{h:02d}", max_instances=1, coalesce=True,
         )
+    for h, m in _TRANSITION_TIMES:
+        _scheduler.add_job(
+            _transition_job, "cron", hour=h, minute=m, second=0,
+            args=[h, m], id=f"transition-{h:02d}{m:02d}", max_instances=1, coalesce=True,
+        )
     _scheduler.start()
     log.info(
         f"APScheduler started — interval poll every {poll_min} min (self-adapting) "
-        f"+ exact-time triggers at {', '.join(f'{h:02d}:00' for h in _TRANSITION_HOURS)}"
+        f"+ exact-time triggers at {', '.join(f'{h:02d}:00' for h in _TRANSITION_HOURS)}, "
+        f"{', '.join(f'{h:02d}:{m:02d}' for h, m in _TRANSITION_TIMES)}"
     )
 
 

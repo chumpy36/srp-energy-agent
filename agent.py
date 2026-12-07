@@ -81,6 +81,7 @@ OVERRIDE_MIN_F = 0.95
 HEAT_DAY_COMFORT   = 70   # 5am–9pm
 HEAT_NIGHT_COMFORT = 68   # 9pm–5am
 MAX_PREHEAT        = 2    # °F above baseline before a winter peak (→ 72°F)
+MORNING_PREHEAT_HRS = 0.5 # Steve 2026-12-07: morning pre-heat only 4:30–5am
 
 # SRP Customer Generation Plan peak windows (weekdays only; weekends always off-peak)
 # Season determined by month:
@@ -691,6 +692,24 @@ def review_peak_day(state: dict, params: dict, day: date, now: datetime,
         (right if score["comfort_score"] >= 90 else wrong).append(
             f"comfort score {score['comfort_score']:.0f}")
 
+    # Steve 2026-12-07: if a thermostat was in ECO at any point in this peak,
+    # the load isn't what the house uses at the comfort setpoint — log the
+    # review, but learn nothing from it.
+    eco_peak = any(r.get("eco") for r in rows)
+    if eco_peak:
+        changes.append("learning skipped: thermostat in ECO during peak")
+        review = {
+            "date": day.isoformat(), "peak": key, "mode": mode, "eco": True,
+            "start_batt": start_b, "end_batt": end_b, "min_batt": min_b, "target": target,
+            "forecast_end": forecast.get("end_soc_pred"),
+            "avg_setback": round(avg_d, 2), "max_setback": max_d,
+            "first_setback": first_up.strftime("%H:%M") if first_up else None,
+            "comfort_score": score["comfort_score"] if score else None,
+            "on_plan": None, "right": right, "wrong": wrong, "changes": changes,
+        }
+        params["reviews"].append(review)
+        return review
+
     # ── Learn the typical peak (comfort-setpoint load, solar) ───────────────
     prof = params["profiles"][key]
     by_hour: dict[int, list[dict]] = {}
@@ -708,7 +727,8 @@ def review_peak_day(state: dict, params: dict, day: date, now: datetime,
     changes.append("typical-peak profile nudged 20% toward today")
 
     # ── Adjust the end-of-peak target, within limits ──────────────────────
-    recent = [r for r in params.get("reviews", []) if r.get("peak") == key][-(TARGET_LOWER_AFTER_DAYS - 1):]
+    recent = [r for r in params.get("reviews", [])
+              if r.get("peak") == key and not r.get("eco")][-(TARGET_LOWER_AFTER_DAYS - 1):]
     on_plan_today = (min_b is not None and min_b >= target - 3 and end_b is not None
                      and (forecast.get("end_soc_pred") is None
                           or abs(end_b - forecast["end_soc_pred"]) <= 5))
@@ -957,19 +977,27 @@ def run_agent(state: dict, config: dict, history: list[dict],
     elif pre_peak:
         if hvac_mode == "HEAT":
             # Pre-heat (Steve 2026-12-06): bank warmth before the peak so the
-            # heat pump can coast into it. The 3–5am window sits in night
-            # hours, so pre-heat from the daytime setpoint, not the 68°F
-            # night one — the house should be at 70°F+ when the 5am peak starts.
-            for z in ("family", "guest"):
-                if hold_state.get(z, {}).get("type", "agent") == "agent":
-                    zone_baselines[z] = HEAT_DAY_COMFORT
-            thermo_delta = -MAX_PREHEAT
+            # heat pump can coast into it. Morning (Steve 2026-12-07): only in
+            # the last 30 min before the 5am peak (4:30–5am); 3–4:30am stays at
+            # the 68°F night setpoint while the battery tops off. The morning
+            # pre-heat starts from the 70°F daytime setpoint, so the house is
+            # 70°F+ when the peak starts. Evening pre-heat: the full 3–5pm.
+            morning      = now.hour < 12
+            preheat_now  = (not morning) or hour_frac >= 5 - MORNING_PREHEAT_HRS
+            if preheat_now:
+                for z in ("family", "guest"):
+                    if hold_state.get(z, {}).get("type", "agent") == "agent":
+                        zone_baselines[z] = HEAT_DAY_COMFORT
+                thermo_delta = -MAX_PREHEAT
+            else:
+                thermo_delta = 0
             lever        = "both" if not batt_good else "temp"
             grid_allowed = not batt_good
             charge_note  = (f"🔋 TBC top-off toward {target_pp}% | {battery_pct:.0f}% now | "
                             f"{(target_pp - battery_pct) / 100 * BATTERY_KWH:.1f}kWh needed | "
                             if not batt_good else f"✅ Battery ready ({battery_pct:.0f}%) | ")
-            decisions.append(f"{charge_note}pre-heat {MAX_PREHEAT}°F above {HEAT_DAY_COMFORT}°F{hold_note}")
+            decisions.append(f"{charge_note}" + (f"pre-heat {MAX_PREHEAT}°F above {HEAT_DAY_COMFORT}°F" if preheat_now
+                             else f"holding night setpoint; pre-heat starts {clock(5 - MORNING_PREHEAT_HRS)}") + hold_note)
             decisions.append(f"🌡️  family {zone_baselines['family']+direction*thermo_delta}°F, guest {zone_baselines['guest']+direction*thermo_delta}°F")
         elif not batt_good:
             lever        = "both"
@@ -1821,6 +1849,7 @@ def _run_cycle(config: dict) -> None:
     samples.append({"t": now.isoformat(), "load": pwall.get("load_kw", 0) or 0,
                     "solar": pwall.get("solar_kw", 0) or 0,
                     "batt": pwall.get("battery_pct"),
+                    "eco": any(d.get("eco_active") for d in nest_devs.values()),
                     "delta": max(0, last_dec.get("thermo_delta", 0) or 0) if last_dec.get("is_peak") else 0})
     keep_after = now - timedelta(minutes=POWER_SAMPLE_KEEP_MIN)
     state["power_samples"] = [
