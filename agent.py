@@ -167,6 +167,8 @@ PLAN_STEP_HRS            = 0.25  # simulation / plan time step
 NON_HVAC_KW              = 0.5   # house load that a setback does not reduce
 SETBACK_LOAD_CUT         = 0.06  # share of cooling load saved per °F of setback
 SETBACK_MAX_STEP_UP      = 2     # °F per cycle, so the house warms gradually
+SETBACK_MIN_HOLD_MIN     = 30    # brake: hold a setback level ≥ 30 min before lowering it
+SETBACK_RELAX_MARGIN_PCT = 5     # brake: lower only if the end-of-peak forecast clears target + 5
 POWER_SAMPLE_KEEP_MIN    = 480   # sample history kept in state.json (covers 2–8pm + review)
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -904,6 +906,7 @@ def run_agent(state: dict, config: dict, history: list[dict],
     powerwall_mode = "autonomous" if (12 <= now.hour < 24 or early_topoff or winter_topoff) else "self_consumption"
     margin_tier   = {"setback": 0, "label": "Ample", "color": "GREEN"}
     peak_plan     = None
+    setback_since = None
     if learned is None:
         learned = load_learned_params()
     poll_mins     = poll_interval_minutes(now)
@@ -937,14 +940,45 @@ def run_agent(state: dict, config: dict, history: list[dict],
         # Setback in effect last cycle, same peak today; at the first read of a
         # peak start from 0 (pre-conditioning deltas are negative) so the first
         # step is also ≤ 2°F.
-        prev_delta = (max(0, last.get("thermo_delta", 0) or 0)
-                      if last.get("is_peak") and last.get("peak_key") == pkey
-                      and str(last.get("timestamp", ""))[:10] == today_str
-                      else 0)
+        same_peak  = (last.get("is_peak") and last.get("peak_key") == pkey
+                      and str(last.get("timestamp", ""))[:10] == today_str)
+        prev_delta = max(0, last.get("thermo_delta", 0) or 0) if same_peak else 0
+        prev_since = last.get("setback_since") if same_peak else None
+
+        # Brake (Steve 2026-12-08, from Jason's replay: on 11 of 155 peak days
+        # the setback reversed 2+ times, e.g. 6/26 80→76→80°F in 35 min). A
+        # setback shuts the compressors off, load drops, the plan sees spare
+        # battery and lowers the setpoint, the compressors restart, and the
+        # setback comes back. So once a setback is applied it is only lowered
+        # after holding ≥ SETBACK_MIN_HOLD_MIN, and only if holding the lower
+        # level to the end of peak still clears the target by
+        # SETBACK_RELAX_MARGIN_PCT. Raising stays immediate (≤ 2°F per cycle).
+        desired    = plan["now_delta"]
+        brake_note = ""
+        if desired < prev_delta:
+            held_min = 0.0
+            if prev_since:
+                try:
+                    held_min = (now - datetime.fromisoformat(prev_since)).total_seconds() / 60
+                except ValueError:
+                    held_min = 0.0
+            lower = prev_delta - 1
+            relax = simulate_peak(hour_frac, float(PEAKS[pkey]["end"]), battery_pct,
+                                  lambda h, d=lower: d, scales, learned["profiles"][pkey])
+            clears = (relax["end_soc"] >= target + SETBACK_RELAX_MARGIN_PCT
+                      and relax["min_soc"] >= BATTERY_FLOOR + 2)
+            if held_min < SETBACK_MIN_HOLD_MIN or not clears:
+                desired    = prev_delta
+                brake_note = (f" | brake: holding {prev_delta}°F ("
+                              + (f"held {held_min:.0f}/{SETBACK_MIN_HOLD_MIN} min"
+                                 if held_min < SETBACK_MIN_HOLD_MIN
+                                 else f"{lower}°F ends {relax['end_soc']:.0f}% < {target + SETBACK_RELAX_MARGIN_PCT}%")
+                              + ")")
         if batt_low:
             thermo_delta = max_sb
         else:
-            thermo_delta = rate_limit_setback(plan["now_delta"], prev_delta)
+            thermo_delta = rate_limit_setback(desired, prev_delta)
+        setback_since = prev_since if (same_peak and thermo_delta == prev_delta and prev_since)                         else now.isoformat()
         margin_tier = budget_tier(thermo_delta)
         peak_plan   = {
             "peak": pkey, "end_soc_pred": round(plan["end_soc"], 1),
@@ -969,7 +1003,7 @@ def run_agent(state: dict, config: dict, history: list[dict],
             f"battery {battery_pct:.0f}% → {plan['end_soc']:.0f}% at {p_end} (target {target}%, "
             f"low {plan['min_soc']:.0f}%) | load ×{scales['load']:.2f}, solar ×{scales['solar']:.2f} vs typical "
             f"({scales['src']}) | now {state.get('load_kw', 0):.1f}kW load/{solar_kw:.1f}kW solar, "
-            f"out {outside_f:.0f}°F{indoor_note} → {margin_tier['label']}{hold_note}"
+            f"out {outside_f:.0f}°F{indoor_note} → {margin_tier['label']}{brake_note}{hold_note}"
         )
         if not plan["feasible"]:
             decisions.append(
@@ -1125,6 +1159,7 @@ def run_agent(state: dict, config: dict, history: list[dict],
         "early_topoff":        early_topoff,
         "peak_plan":           peak_plan,
         "peak_key":            current_peak(now),
+        "setback_since":       setback_since,
         "hvac_mode":           hvac_mode,
         "winter_topoff":       winter_topoff,
         "is_night":            night,
