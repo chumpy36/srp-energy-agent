@@ -70,10 +70,12 @@ MAX_PRECOOL   = 3      # °F below baseline, pre-peak → 73°F (Steve 2026-12-0
                        # same whether or not the battery is full). Also the
                        # comfort score's overshoot limit.
 
-# Manual-change detection (Steve 2026-12-06): one 1°F press on the Nest.
-# 0.95 rather than 1.0 so a 1°F press still registers after °C→°F rounding,
-# while the Nest's own 0.5°C (0.9°F) setpoint rounding does not.
-OVERRIDE_MIN_F = 0.95
+# Manual-change detection (Steve 2026-12-07): ≥ 1.5°F. Jason's replay showed a
+# 1°F threshold can't work: setpoints go out in 0.1°C steps (76°F → 24.4°C,
+# read back 75.9°F), so the Nest's own 0.5°C blip reads exactly 1.0°F off at
+# 76/78/80°F — the same reading as a real 1°F press. 1°F presses are now
+# ignored; 2°F and up are honoured. All holds still drop at each peak start.
+OVERRIDE_MIN_F = 1.5
 
 # Comfort setpoints — heating (thermostats in HEAT; Steve 2026-12-06).
 # Heat pump, so heating draws on the battery exactly like cooling does.
